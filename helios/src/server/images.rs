@@ -117,19 +117,19 @@ struct DecodedImageRequest {
     core_parameters: CoreParameters,
 }
 
-struct RawImagePayload {
-    bytes: Vec<u8>,
-    content_type: Option<String>,
+pub(super) struct RawImagePayload {
+    pub(super) bytes: Vec<u8>,
+    pub(super) content_type: Option<String>,
 }
 
-fn unix_timestamp_secs() -> u64 {
+pub(super) fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
-fn os_random_seed() -> u64 {
+pub(super) fn os_random_seed() -> u64 {
     #[cfg(target_os = "linux")]
     {
         let mut bytes = [0u8; 8];
@@ -252,7 +252,7 @@ fn parse_optional_f32(object: &Map<String, Value>, field: &str) -> Result<Option
     Ok(Some(narrowed))
 }
 
-fn resolve_diffusion_core_parameters(
+pub(super) fn resolve_diffusion_core_parameters(
     contract: &PreparedContract,
     object: &Map<String, Value>,
 ) -> Result<CoreParameters> {
@@ -692,7 +692,7 @@ fn encode_image_b64(
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-async fn read_request_body(
+pub(super) async fn read_request_body(
     body: axum::body::Body,
     limit: usize,
 ) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
@@ -728,14 +728,14 @@ async fn read_request_body(
     }
 }
 
-fn with_request_id(mut response: Response, id: &str) -> Response {
+pub(super) fn with_request_id(mut response: Response, id: &str) -> Response {
     if let Ok(value) = id.parse() {
         response.headers_mut().insert("x-request-id", value);
     }
     response
 }
 
-fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Response {
+pub(super) fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Response {
     if state.log_to_stderr {
         http::log_failure(id, stage, &failure);
     }
@@ -924,7 +924,7 @@ pub(super) async fn generate(
     }
 }
 
-fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<ImageEncoding> {
+pub(super) fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<ImageEncoding> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         return Some(ImageEncoding::Png);
     }
@@ -953,7 +953,7 @@ fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<Imag
     }
 }
 
-fn decode_raw_image(processor: &ImageProcessor, payload: &RawImagePayload) -> Result<RgbImage> {
+pub(super) fn decode_raw_image(processor: &ImageProcessor, payload: &RawImagePayload) -> Result<RgbImage> {
     if payload.bytes.is_empty() {
         return Err(Error::admission(
             AdmissionError::Image,
@@ -1041,7 +1041,7 @@ fn decode_base64_image_string(raw: &str, max_encoded_bytes: usize) -> Result<Raw
     })
 }
 
-fn parse_json_image_entry(value: &Value, max_encoded_bytes: usize) -> Result<RawImagePayload> {
+pub(super) fn parse_json_image_entry(value: &Value, max_encoded_bytes: usize) -> Result<RawImagePayload> {
     match value {
         Value::String(s) => decode_base64_image_string(s, max_encoded_bytes),
         Value::Object(obj) => {
@@ -1401,7 +1401,7 @@ fn fit_single_image_patches(
     })
 }
 
-fn fit_images_to_diffusion_budget(
+pub(super) fn fit_images_to_diffusion_budget(
     processor: &ImageProcessor,
     images: &[RgbImage],
     max_patch_cap: usize,
@@ -1487,7 +1487,7 @@ fn fit_images_to_diffusion_budget(
         .collect()
 }
 
-fn render_edit_prompt(
+pub(super) fn render_edit_prompt(
     frontend: &Frontend,
     image_count: usize,
     text: &str,
@@ -1913,6 +1913,18 @@ async fn json_response(
                             (idx, encode_image_b64(&image, output_format, output_compression))
                         }));
                     }
+                    Some(DiffusionEvent::CompletedVideo(_)) => {
+                        drop(active);
+                        return rejection(
+                            state,
+                            &id,
+                            "generation",
+                            Error::execution(
+                                ExecutionError::Completion,
+                                "image generation received unexpected video output",
+                            ),
+                        );
+                    }
                     Some(DiffusionEvent::Error(err)) => {
                         drop(active);
                         return rejection(state, &id, "generation", err);
@@ -2043,6 +2055,19 @@ fn stream_response(
                             break;
                         }
                     }
+                }
+                Some(DiffusionEvent::CompletedVideo(_)) => {
+                    let err = Error::execution(
+                        ExecutionError::Completion,
+                        "image generation received unexpected video output",
+                    );
+                    let payload = Protocol::Chat.failure(&err);
+                    yield Ok(
+                        SseEvent::default()
+                            .event("error")
+                            .data(payload.to_string()),
+                    );
+                    break;
                 }
                 Some(DiffusionEvent::Error(err)) => {
                     let payload = Protocol::Chat.failure(&err);
@@ -2251,6 +2276,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -2894,6 +2920,7 @@ mod tests {
             image_editing: false,
             preview_images: false,
             iteration_bounds: None,
+            video_outputs: Vec::new(),
             image_outputs: variants
                 .iter()
                 .enumerate()
@@ -3731,6 +3758,7 @@ mod tests {
                 speculative_survival: None,
                 proposal_confidence: None,
                 outputs,
+                video_outputs: Vec::new(),
                 timing: crate::execution::ExecutionTiming {
                     gpu_ns,
                     wall_ns: dur_ns,
@@ -3879,6 +3907,7 @@ mod tests {
                         break;
                     }
                     DiffusionEvent::Error(err) => panic!("diffusion generation failed: {err}"),
+                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
                 }
             }
             assert_eq!(steps, vec![1, 2, 3]);
@@ -3960,6 +3989,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -4495,6 +4525,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5176,6 +5207,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5610,6 +5642,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5937,6 +5970,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6113,6 +6147,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6510,6 +6545,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6751,6 +6787,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6996,6 +7033,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),

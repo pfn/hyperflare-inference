@@ -967,6 +967,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
                             outputs: Vec::new(),
+                            video_outputs: Vec::new(),
                             fence, graph_index: graph, timing,
                             records,
                         };
