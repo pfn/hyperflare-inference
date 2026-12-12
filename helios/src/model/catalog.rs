@@ -144,6 +144,7 @@ fn validate_diffusion_inner(
     let mut decode_patch_tokens = HashSet::new();
     let mut denoise_patch_tokens = HashSet::new();
     let mut seen_image_variants = HashSet::new();
+    let mut seen_video_variants = HashSet::new();
     for graph in &manifest.graphs {
         if !graph.kind.is_diffusion() {
             continue;
@@ -184,6 +185,25 @@ fn validate_diffusion_inner(
                             )
                             .into());
                         }
+                    } else if output.kind.is_video_nv12_output() {
+                        let (width, height, frames) = output
+                            .kind
+                            .video_nv12_dimensions(&buffer.shape)
+                            .ok_or("invalid video output buffer shape")?;
+                        if !seen_video_variants.insert((
+                            graph.batch_capacity,
+                            width,
+                            height,
+                            frames,
+                            output.rate_hz,
+                        )) {
+                            return Err(format!(
+                                "duplicate diffusion_decode video variant {width}x{height}x{frames}@{fps} at batch_capacity {}",
+                                graph.batch_capacity,
+                                fps = output.rate_hz
+                            )
+                            .into());
+                        }
                     }
                 }
             }
@@ -210,8 +230,8 @@ fn validate_diffusion_inner(
     }
 
     let capabilities = crate::model::CoreCapabilities::from_contract(&config.contract, manifest)?;
-    if capabilities.image_outputs.is_empty() {
-        return Err("prepared diffusion model declares no image output ports".into());
+    if capabilities.image_outputs.is_empty() && capabilities.video_outputs.is_empty() {
+        return Err("prepared diffusion model declares no image or video output ports".into());
     }
     Ok(())
 }

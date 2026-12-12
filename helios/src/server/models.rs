@@ -91,6 +91,8 @@ impl ModelCatalog {
             .collect();
         let produces_text = capabilities.produces(Modality::Text);
         let produces_image = capabilities.produces(Modality::Image);
+        let produces_video =
+            capabilities.produces(Modality::Video) && !capabilities.video_outputs.is_empty();
         let accepts_image = capabilities.accepts(Modality::Image);
         let vocab_size = if produces_text {
             model.contract.vocabulary
@@ -154,6 +156,35 @@ impl ModelCatalog {
             flare.insert("resolutions".into(), json!(resolutions));
             flare.insert("default_resolution".into(), json!(default_resolution));
             flare.insert("image_editing".into(), json!(capabilities.image_editing));
+        }
+        if produces_video {
+            let video_variants: Vec<Value> = capabilities
+                .video_outputs
+                .iter()
+                .map(|variant| {
+                    json!({
+                        "size": format!("{}x{}", variant.width, variant.height),
+                        "width": variant.width,
+                        "height": variant.height,
+                        "frames": variant.frames,
+                        "fps": variant.fps,
+                        "seconds": super::videos::format_video_seconds(variant.frames, variant.fps),
+                        "has_audio": variant.audio.is_some(),
+                        "default": variant.default_variant,
+                    })
+                })
+                .collect();
+            let default_variant = capabilities.default_video_output();
+            let default_video_size = default_variant
+                .map(|variant| format!("{}x{}", variant.width, variant.height))
+                .unwrap_or_default();
+            let default_video_seconds = default_variant
+                .map(|variant| super::videos::format_video_seconds(variant.frames, variant.fps))
+                .unwrap_or_default();
+            flare.insert("video_variants".into(), json!(video_variants));
+            flare.insert("default_video_size".into(), json!(default_video_size));
+            flare.insert("default_video_seconds".into(), json!(default_video_seconds));
+            flare.insert("video_i2v".into(), json!(capabilities.image_editing));
         }
         if let Some(bounds) = capabilities.iteration_bounds {
             flare.insert(
@@ -234,6 +265,9 @@ impl ModelCatalog {
                 supported_endpoints.push("/v1/images/edits");
             }
         }
+        if produces_video {
+            supported_endpoints.push("/v1/videos");
+        }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
         info_fields.insert("supported_endpoints".into(), json!(supported_endpoints));
@@ -255,6 +289,21 @@ impl ModelCatalog {
             info_fields.insert("supported_sizes".into(), json!(resolutions));
             info_fields.insert("default_size".into(), json!(default_resolution));
         }
+        if produces_video {
+            let mut sizes = Vec::new();
+            for variant in &capabilities.video_outputs {
+                let label = format!("{}x{}", variant.width, variant.height);
+                if !sizes.contains(&label) {
+                    sizes.push(label);
+                }
+            }
+            let default_video_size = capabilities
+                .default_video_output()
+                .map(|variant| format!("{}x{}", variant.width, variant.height))
+                .unwrap_or_default();
+            info_fields.insert("supported_video_sizes".into(), json!(sizes));
+            info_fields.insert("default_video_size".into(), json!(default_video_size));
+        }
         let model_info = json!({
             "model_name": id,
             "model_info": Value::Object(info_fields),
@@ -274,6 +323,9 @@ impl ModelCatalog {
         }
         if produces_image {
             ollama_capabilities.push("image_generation");
+        }
+        if produces_video {
+            ollama_capabilities.push("video_generation");
         }
         let details = json!({
             "parent_model": "",
@@ -837,5 +889,76 @@ mod tests {
         .await;
         serving.abort();
         result.unwrap();
+    }
+
+    #[test]
+    fn video_catalog_advertises_video_variants_endpoints_and_i2v() {
+        let model = config();
+        let caps = CoreCapabilities {
+            input_modalities: vec![Modality::Text, Modality::Image],
+            output_modalities: vec![Modality::Video, Modality::Audio],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: true,
+            preview_images: false,
+            image_outputs: vec![],
+            video_outputs: vec![crate::model::VideoOutputVariant {
+                graph_name: "decode_720p".into(),
+                graph_index: 2,
+                buffer: "video_out".into(),
+                kind: crate::model::contract::OutputKind::VideoNv12U8,
+                width: 1280,
+                height: 720,
+                frames: 121,
+                fps: 24,
+                patch_tokens: 4096,
+                default_variant: true,
+                audio: Some(crate::model::AudioOutputSpec {
+                    buffer: "audio_out".into(),
+                    sample_rate: 24_000,
+                    channels: 2,
+                    samples_per_channel: 121_000,
+                }),
+            }],
+            iteration_bounds: Some(crate::model::contract::IterationBounds {
+                default_steps: 20,
+                min_steps: 4,
+                max_steps: 50,
+            }),
+        };
+        let catalog = ModelCatalog::new(&model, &caps, &[], None);
+        assert_eq!(catalog.model_info["model_info"]["mode"], "video_generation");
+        assert_eq!(
+            catalog.model_info["model_info"]["supported_endpoints"],
+            json!(["/v1/videos"])
+        );
+        assert_eq!(
+            catalog.model_info["model_info"]["supported_video_sizes"],
+            json!(["1280x720"])
+        );
+        assert_eq!(
+            catalog.model_info["model_info"]["default_video_size"],
+            "1280x720"
+        );
+        assert_eq!(
+            catalog.ollama_info["capabilities"],
+            json!(["vision", "video_generation"])
+        );
+        assert_eq!(catalog.card["flare"]["default_video_size"], "1280x720");
+        assert_eq!(catalog.card["flare"]["default_video_seconds"], "5.04");
+        assert_eq!(catalog.card["flare"]["video_i2v"], true);
+        assert_eq!(
+            catalog.card["flare"]["video_variants"][0],
+            json!({
+                "size": "1280x720",
+                "width": 1280,
+                "height": 720,
+                "frames": 121,
+                "fps": 24,
+                "seconds": "5.04",
+                "has_audio": true,
+                "default": true,
+            })
+        );
     }
 }

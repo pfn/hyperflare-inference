@@ -84,6 +84,7 @@ pub struct Paths {
     pub core_cache: Option<String>,
     pub prefix_cache: Option<String>,
     pub hub_cache: Option<String>,
+    pub video_dir: Option<String>,
 }
 
 impl Configuration {
@@ -169,6 +170,11 @@ impl Configuration {
     /// Hugging Face hub cache that prepared-core acquisition may borrow from.
     pub fn hub_cache(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.hub_cache.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+
+    /// Directory storing `/v1/videos` job records and completed MP4 clips.
+    pub fn video_dir(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.video_dir.as_deref()).map(|path| expand(home, Path::new(path)))
     }
 
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {

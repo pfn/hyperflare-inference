@@ -2532,11 +2532,18 @@ impl NativeModel {
     }
 
     pub fn manifests(&self) -> Result<Vec<ExecutionManifest>> {
+        let contract: Option<crate::model::PreparedContract> = self
+            .server_config
+            .get("model_contract")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
         self.ranks
             .iter()
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
+                if let Some(contract) = &contract {
+                    manifest.bind_video_outputs(contract)?;
+                }
                 manifest.offload = self.offload.binding(index).map(|b| {
                     crate::offload::Binding::new(
                         b,

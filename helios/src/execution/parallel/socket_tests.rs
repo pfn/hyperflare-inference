@@ -241,6 +241,7 @@ fn default_completion(
         proposal_confidence: None,
         speculative_survival: None,
         outputs: Vec::new(),
+        video_outputs: Vec::new(),
         fence,
         graph_index: graph,
         timing,

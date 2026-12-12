@@ -12,8 +12,8 @@ pub use checkpoints::CheckpointAccounting;
 pub mod diffusion;
 pub use diffusion::{
     DiffusionCatalog, DiffusionCompletionEvent, DiffusionCostKey, DiffusionGraphEntry,
-    DiffusionLane, DiffusionPhase, DiffusionPlan, DiffusionPolicyConfig, DiffusionRequestSpec,
-    DiffusionResolution, DiffusionScheduler, DiffusionStep,
+    DiffusionLane, DiffusionOutputKind, DiffusionPhase, DiffusionPlan, DiffusionPolicyConfig,
+    DiffusionRequestSpec, DiffusionResolution, DiffusionScheduler, DiffusionStep,
 };
 mod learning;
 mod policy;

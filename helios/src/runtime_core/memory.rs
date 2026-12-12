@@ -583,6 +583,23 @@ impl NativeResources {
     }
 }
 
+/// Transient VRAM headroom reserved on video-capable cores for per-clip NVENC sessions.
+const NVENC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
+
+fn contract_declares_nvenc_video(config: &serde_json::Value) -> bool {
+    config
+        .get("model_contract")
+        .and_then(|contract| serde_json::from_value::<crate::model::PreparedContract>(contract.clone()).ok())
+        .is_some_and(|contract| {
+            contract.graphs.iter().any(|graph| {
+                graph
+                    .outputs
+                    .iter()
+                    .any(|output| output.kind == crate::model::contract::OutputKind::VideoNv12U8)
+            })
+        })
+}
+
 fn headroom(config: &serde_json::Value) -> Result<u64> {
     let reserve = config
         .get("reserve_bytes")
@@ -593,8 +610,14 @@ fn headroom(config: &serde_json::Value) -> Result<u64> {
         })
         .transpose()?
         .unwrap_or(0);
+    let nvenc_reserve = if contract_declares_nvenc_video(config) {
+        NVENC_TRANSIENT_HEADROOM_BYTES
+    } else {
+        0
+    };
     reserve
         .checked_add(HEADROOM_BYTES)
+        .and_then(|bytes| bytes.checked_add(nvenc_reserve))
         .ok_or_else(|| invalid("memory reserve overflows the device budget"))
 }
 
@@ -5394,6 +5417,45 @@ SwapTotal:              0 kB
                 |_, _| Some(0),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn nvenc_video_contract_reserves_transient_vram_headroom() {
+        let base_config = serde_json::json!({
+            "reserve_bytes": 64u64 << 20,
+            "model_contract": crate::model::testing::metadata(),
+        });
+        assert_eq!(
+            headroom(&base_config).unwrap(),
+            (64 << 20) + HEADROOM_BYTES
+        );
+
+        let mut video_contract = crate::model::testing::metadata();
+        video_contract.graphs.push(crate::model::contract::GraphContract {
+            graph: "decode_video".into(),
+            kind: crate::model::contract::GraphOperation::DiffusionDecode,
+            inputs: vec![],
+            state: vec![],
+            state_rows_per_request: 1,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            pending_token: None,
+            tuned_bindings: vec![],
+            outputs: vec![crate::model::contract::OutputBinding {
+                buffer: "video_nv12".into(),
+                kind: crate::model::contract::OutputKind::VideoNv12U8,
+                rate_hz: 24,
+                default_variant: true,
+            }],
+        });
+        let video_config = serde_json::json!({
+            "reserve_bytes": 64u64 << 20,
+            "model_contract": video_contract,
+        });
+        assert_eq!(
+            headroom(&video_config).unwrap(),
+            (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES
         );
     }
 }

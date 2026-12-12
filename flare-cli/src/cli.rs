@@ -684,6 +684,7 @@ impl OrbitPush {
             stage_only: false,
             prestaged: false,
             api_key_file: None,
+            video_dir: None,
             scheduler_policy: "balanced".into(),
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
@@ -889,6 +890,7 @@ impl OrbitRun {
             stage_only: false,
             prestaged: false,
             api_key_file: self.api_key_file.clone(),
+            video_dir: None,
             scheduler_policy: self
                 .scheduler_policy
                 .clone()
@@ -1044,6 +1046,10 @@ pub struct Run {
     /// File containing the serving API key; overrides [server].api_key, including with an empty file.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
+
+    /// Directory for /v1/videos jobs and completed MP4 files [default: paths.video_dir, else ~/.cache/flare/videos].
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub video_dir: Option<PathBuf>,
 
     /// Favor token throughput or balance it with output cadence; both retain token-service fairness.
     #[arg(long, value_name = "MODE", default_value = "balanced",

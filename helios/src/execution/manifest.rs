@@ -196,6 +196,18 @@ pub struct OutputReadback {
     pub rank_zero_only: bool,
 }
 
+/// Device-resident NV12 video output encoded directly on rank 0 via NVENC instead of
+/// copying uncompressed frames through pinned host `output_readback` storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoOutputBinding {
+    pub graph_index: usize,
+    pub buffer_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+}
+
 /// Compute checked byte extent for an output buffer covering `batch_capacity` items.
 pub(crate) fn checked_output_readback_bytes(
     per_item_bytes: usize,
@@ -575,6 +587,8 @@ pub struct ExecutionManifest {
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
+    /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
+    pub video_outputs: Vec<VideoOutputBinding>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -599,6 +613,48 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.
+    pub fn bind_video_outputs(&mut self, contract: &crate::model::PreparedContract) -> Result<()> {
+        let mut video_outputs = Vec::new();
+        for (graph_index, descriptor) in self.graphs.iter().enumerate() {
+            let Ok(semantics) = contract.graph(&descriptor.name) else {
+                continue;
+            };
+            for output in &semantics.outputs {
+                if output.kind != crate::model::contract::OutputKind::VideoNv12U8 {
+                    continue;
+                }
+                let buffer = self.buffer(&output.buffer)?;
+                output.kind.validate_buffer_layout(
+                    descriptor.batch_capacity,
+                    buffer.dtype,
+                    &buffer.shape,
+                    buffer.nbytes,
+                    output.rate_hz,
+                )?;
+                let (width, height, frames) = output
+                    .kind
+                    .video_nv12_dimensions(&buffer.shape)
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Manifest,
+                            "VIDEO_NV12_U8 output buffer has invalid NV12 geometry",
+                        )
+                    })?;
+                video_outputs.push(VideoOutputBinding {
+                    graph_index,
+                    buffer_name: output.buffer.clone(),
+                    width,
+                    height,
+                    frames,
+                    fps: output.rate_hz,
+                });
+            }
+        }
+        self.video_outputs = video_outputs;
+        Ok(())
+    }
+
     /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
     pub fn check_async_transfers(&self) -> Result<()> {
         if let Some(health) = &self.async_transfers {
