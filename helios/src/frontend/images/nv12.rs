@@ -18,7 +18,7 @@ use super::*;
 /// matrix convert with shifted colors. Both dimensions must be even because
 /// NV12 chroma is 2x2 subsampled.
 pub(crate) fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Result<RgbImage> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
             "NV12 frame dimensions must be positive and even",
         ))));
@@ -46,9 +46,9 @@ pub(crate) fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Result<Rg
     const CB_TO_B: i32 = 17305;
 
     let luma_term: Vec<i32> = (0..256)
-        .map(|value| (value as i32 - 16) * LUMA)
+        .map(|value| (value - 16) * LUMA)
         .collect();
-    let chroma_terms: Vec<i32> = (0..256).map(|value| value as i32 - 128).collect();
+    let chroma_terms: Vec<i32> = (0..256).map(|value| value - 128).collect();
     let clamp = |value: i32| value.clamp(0, 255) as u8;
 
     let chroma_width = width / 2;

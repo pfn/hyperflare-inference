@@ -19,6 +19,7 @@ mod moonvit;
 mod orientation;
 mod conditioned;
 mod nv12;
+mod video;
 mod padded_grid;
 mod record;
 pub use conditioned::{ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput};
