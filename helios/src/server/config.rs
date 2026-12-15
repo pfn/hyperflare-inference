@@ -375,6 +375,7 @@ impl Bootstrap {
                     error,
                 ))
             })?,
+            video_feature_token: None,
             device_pages: match object.get("device_pages").filter(|v| !v.is_null()) {
                 None => None,
                 Some(_) => Some(u32::try_from(integer("device_pages", None)?).map_err(|error| {
@@ -426,6 +427,7 @@ impl Bootstrap {
                 image_limits(&model.contract.vision, model.limits.max_sequence_tokens)?,
             )?;
             validate_loaded_image_processor(&model, &mut processor, Some(&frontend))?;
+            model.video_feature_token = processor.video_feature_token();
             Some(processor)
         } else {
             if frontend_settings.image.is_some() {

@@ -1185,6 +1185,15 @@ impl ImageProcessor {
         Ok(images)
     }
 
+    /// The token that bears vision features besides the image feature token:
+    /// the Qwen video pad. `None` for every other profile.
+    pub fn video_feature_token(&self) -> Option<u32> {
+        match &self.profile {
+            Profile::Qwen(profile) => Some(profile.video_token_id),
+            _ => None,
+        }
+    }
+
     /// Geometry of a `pairs`-pair video of frames sized `width` x `height`: the
     /// resized per-frame grid repeated along the temporal axis, one vision input.
     pub(crate) fn video_geometry(
