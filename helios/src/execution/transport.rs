@@ -693,8 +693,7 @@ impl GraphExecutor {
         let mut max_output_bytes = 0usize;
         let mut output_readbacks = Vec::with_capacity(manifest.graphs.len());
         let mut video_encodes = Vec::with_capacity(manifest.graphs.len());
-        let mut max_video_width = 0u32;
-        let mut max_video_height = 0u32;
+        let mut video_dimensions = std::collections::BTreeSet::new();
         for (graph_index, graph) in manifest.graphs.iter().enumerate() {
             let mut graph_readbacks = Vec::new();
             let mut graph_videos = Vec::new();
@@ -708,8 +707,7 @@ impl GraphExecutor {
                     v.graph_index == graph_index && v.buffer_name == binding.buffer_name
                 }) {
                     if rank_zero {
-                        max_video_width = max_video_width.max(video.width);
-                        max_video_height = max_video_height.max(video.height);
+                        video_dimensions.insert((video.width, video.height));
                         graph_videos.push(ResolvedVideoEncode {
                             buffer_name: binding.buffer_name.clone(),
                             device_address: buffer.address as u64,
@@ -740,31 +738,6 @@ impl GraphExecutor {
             output_readbacks.push(graph_readbacks);
             video_encodes.push(graph_videos);
         }
-        let nvenc = if rank_zero && max_video_width > 0 && max_video_height > 0 {
-            let lib = tinymp4::NvencLibrary::load().map_err(|error| {
-                Error::execution(
-                    ExecutionError::State,
-                    format!("NVENC initialization failed for video-capable core: {error}"),
-                )
-            })?;
-            // SAFETY: `manifest.context` is a valid live CUDA context for this rank.
-            unsafe {
-                lib.probe_h264_nv12(
-                    manifest.context as *mut std::ffi::c_void,
-                    max_video_width,
-                    max_video_height,
-                )
-            }
-            .map_err(|error| {
-                Error::execution(
-                    ExecutionError::State,
-                    format!("NVENC H.264/NV12 probe failed at startup: {error}"),
-                )
-            })?;
-            Some(lib)
-        } else {
-            None
-        };
         let upload_capacity = manifest
             .graphs
             .iter()
@@ -774,6 +747,36 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        // Load and probe NVENC after `Stream::open` has bound and verified `manifest.context`.
+        let nvenc = if rank_zero && !video_dimensions.is_empty() {
+            let lib = tinymp4::NvencLibrary::load().map_err(|error| {
+                Error::execution(
+                    ExecutionError::State,
+                    format!("NVENC initialization failed for video-capable core: {error}"),
+                )
+            })?;
+            for (width, height) in video_dimensions {
+                // SAFETY: `Stream::open` has bound and validated `manifest.context` for this rank.
+                unsafe {
+                    lib.probe_h264_nv12(
+                        manifest.context as *mut std::ffi::c_void,
+                        width,
+                        height,
+                    )
+                }
+                .map_err(|error| {
+                    Error::execution(
+                        ExecutionError::State,
+                        format!(
+                            "NVENC H.264/NV12 probe failed at startup for {width}x{height}: {error}"
+                        ),
+                    )
+                })?;
+            }
+            Some(lib)
+        } else {
+            None
+        };
         #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]

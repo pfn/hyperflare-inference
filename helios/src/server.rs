@@ -41,9 +41,7 @@ pub use diffusion_runtime::{
     DecodedAudio, DecodedImage, DecodedVideo, DiffusionEvent, DiffusionGeneration,
     DiffusionRequest, DiffusionRuntime,
 };
-pub use videos::{
-    DEFAULT_VIDEO_MAX_BYTES, DEFAULT_VIDEO_TTL, VideoJobError, VideoJobRecord, VideoJobStatus,
-};
+pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
@@ -490,9 +488,7 @@ impl HttpState {
     }
 
     fn supports_video_diffusion(&self) -> std::result::Result<(), Error> {
-        if !self.capabilities.produces(crate::model::Modality::Video)
-            || self.capabilities.video_outputs.is_empty()
-        {
+        if !self.capabilities.serves_video() {
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "video generation is not supported by this model core",
@@ -658,16 +654,24 @@ impl Server {
             &model.contract,
             &manifest,
         )?);
+        for variant in &capabilities.video_outputs {
+            if !manifest.is_video_output(variant.graph_index, &variant.buffer) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "VIDEO_NV12_U8 output {:?} in graph {} is not bound in ExecutionManifest",
+                        variant.buffer, variant.graph_name
+                    ),
+                )
+                .into());
+            }
+        }
         let run = run_id();
         let video_store = if capabilities.serves_video() {
             let dir = config.video_dir.clone().unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("flare-videos-{}-{run:x}", std::process::id()))
             });
-            Some(Arc::new(videos::VideoStore::open(
-                dir,
-                videos::DEFAULT_VIDEO_MAX_BYTES,
-                videos::DEFAULT_VIDEO_TTL,
-            )?))
+            Some(Arc::new(videos::VideoStore::open(dir)?))
         } else {
             None
         };

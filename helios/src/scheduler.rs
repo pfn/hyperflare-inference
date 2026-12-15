@@ -5622,9 +5622,6 @@ mod tail_balance_tests {
             resolutions: vec![diffusion::DiffusionResolution {
                 width: 512,
                 height: 512,
-                channels: 3,
-                frames: 1,
-                fps: 0,
                 output_kind: diffusion::DiffusionOutputKind::Image { channels: 3 },
                 patch_tokens: 1024,
             }],

@@ -349,7 +349,7 @@ impl DiffusionInputs {
                             ValueSource::DiffusionStepCount => lane.total_steps as i64,
                             ValueSource::ImageWidth => res.width as i64,
                             ValueSource::ImageHeight => res.height as i64,
-                            ValueSource::VideoFrames => res.frames as i64,
+                            ValueSource::VideoFrames => res.frames() as i64,
                             ValueSource::ImageFeatureSlot => {
                                 Self::resolve_image_slot(self.feature_slots, image_slot)?
                             }
@@ -555,7 +555,7 @@ impl DiffusionInputs {
                     ValueSource::DiffusionStepCount => values.push(lane.total_steps as i64),
                     ValueSource::ImageWidth => values.push(res.width as i64),
                     ValueSource::ImageHeight => values.push(res.height as i64),
-                    ValueSource::VideoFrames => values.push(res.frames as i64),
+                    ValueSource::VideoFrames => values.push(res.frames() as i64),
                     _ => return Err("unsupported diffusion value source".into()),
                 }
 
@@ -1193,8 +1193,8 @@ pub(super) fn apply_diffusion_completion(
                     };
                     if clip.width != expected_res.width
                         || clip.height != expected_res.height
-                        || clip.fps != expected_res.fps
-                        || clip.frames.len() != expected_res.frames as usize
+                        || clip.fps != expected_res.fps()
+                        || clip.frames.len() != expected_res.frames() as usize
                     {
                         entry.incoming.fail(Error::execution(
                             ExecutionError::Completion,
@@ -1260,7 +1260,7 @@ pub(super) fn apply_diffusion_completion(
                     }
                     continue;
                 }
-                let expected_channels = expected_res.channels as usize;
+                let expected_channels = expected_res.channels() as usize;
                 let expected_bytes = (expected_res.width as usize)
                     .checked_mul(expected_res.height as usize)
                     .and_then(|px| px.checked_mul(expected_channels))
@@ -1301,7 +1301,7 @@ pub(super) fn apply_diffusion_completion(
                     entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
                         width: expected_res.width,
                         height: expected_res.height,
-                        channels: expected_res.channels,
+                        channels: expected_res.channels(),
                         bytes: readback.bytes,
                     }));
                     metrics.completed.fetch_add(1, Ordering::Relaxed);
@@ -4852,8 +4852,8 @@ pub(crate) mod tests {
         decode_16.outputs[0].kind = OutputKind::ImageRgbaU8;
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
-        assert_eq!(catalog.resolutions[0].channels, 4);
-        assert_eq!(catalog.resolutions[1].channels, 3);
+        assert_eq!(catalog.resolutions[0].channels(), 4);
+        assert_eq!(catalog.resolutions[1].channels(), 3);
 
         // Non-image output kind on a DiffusionDecode graph must be rejected by DiffusionCatalog.
         let mut bad_config = config.clone();

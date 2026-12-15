@@ -12,7 +12,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json,
@@ -39,9 +39,11 @@ use crate::{
 };
 
 /// Default on-disk retention cap for completed video files (4 GiB).
-pub const DEFAULT_VIDEO_MAX_BYTES: u64 = 4 << 30;
+const DEFAULT_VIDEO_MAX_BYTES: u64 = 4 << 30;
 /// Default on-disk retention lifetime for video jobs (24 hours).
-pub const DEFAULT_VIDEO_TTL: Duration = Duration::from_secs(24 * 3600);
+const DEFAULT_VIDEO_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Minimum interval between periodic TTL directory sweeps when tracked bytes fit within `max_bytes`.
+const VIDEO_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Bounded per-chunk read size for streaming `GET /v1/videos/{id}/content` responses (64 KiB).
 const VIDEO_STREAM_CHUNK_BYTES: usize = 64 << 10;
 
@@ -97,6 +99,30 @@ struct ActiveVideoJob {
     deleted: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct SweepState {
+    tracked_bytes: u64,
+    added_during_sweep: u64,
+    last_sweep: Option<Instant>,
+    sweeping: bool,
+    #[cfg(test)]
+    sweep_count: u64,
+}
+
+struct SweepGuard<'a> {
+    state: &'a Mutex<SweepState>,
+    disarmed: bool,
+}
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.sweeping = false;
+        }
+    }
+}
+
 /// Filesystem-indexed store for `/v1/videos` jobs and MP4 artifacts.
 ///
 /// Completed MP4s and metadata live exclusively on disk (`<dir>/<id>.mp4` and `<dir>/<id>.json`).
@@ -106,11 +132,16 @@ pub(super) struct VideoStore {
     max_bytes: u64,
     ttl: Duration,
     active: Mutex<HashMap<String, ActiveVideoJob>>,
+    sweep_state: Mutex<SweepState>,
     tmp_nonce: AtomicU64,
 }
 
 impl VideoStore {
-    pub(super) fn open(dir: PathBuf, max_bytes: u64, ttl: Duration) -> Result<Self> {
+    pub(super) fn open(dir: PathBuf) -> Result<Self> {
+        Self::open_with_limits(dir, DEFAULT_VIDEO_MAX_BYTES, DEFAULT_VIDEO_TTL)
+    }
+
+    fn open_with_limits(dir: PathBuf, max_bytes: u64, ttl: Duration) -> Result<Self> {
         fs::create_dir_all(&dir).map_err(|e| {
             Error::execution(
                 ExecutionError::State,
@@ -122,6 +153,7 @@ impl VideoStore {
             max_bytes,
             ttl,
             active: Mutex::new(HashMap::new()),
+            sweep_state: Mutex::new(SweepState::default()),
             tmp_nonce: AtomicU64::new(1),
         };
         store.recover_on_startup();
@@ -157,10 +189,11 @@ impl VideoStore {
         write_result
     }
 
-    fn write_record(&self, record: &VideoJobRecord) -> std::io::Result<()> {
+    fn write_record(&self, record: &VideoJobRecord) -> std::io::Result<usize> {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        self.write_atomic(&self.json_path(&record.id), &bytes)
+        self.write_atomic(&self.json_path(&record.id), &bytes)?;
+        Ok(bytes.len())
     }
 
     fn read_record_from_disk(&self, id: &str) -> Option<VideoJobRecord> {
@@ -270,16 +303,19 @@ impl VideoStore {
         record.progress = 100;
         record.completed_at = Some(images::unix_timestamp_secs());
         record.error = None;
-        if let Err(err) = self.write_record(&record) {
-            let _ = fs::remove_file(self.mp4_path(id));
-            self.fail_job(
-                id,
-                "storage_error",
-                format!("failed to write video metadata: {err}"),
-                deleted,
-            );
-            return;
-        }
+        let json_bytes = match self.write_record(&record) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = fs::remove_file(self.mp4_path(id));
+                self.fail_job(
+                    id,
+                    "storage_error",
+                    format!("failed to write video metadata: {err}"),
+                    deleted,
+                );
+                return;
+            }
+        };
 
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         active.remove(id);
@@ -289,7 +325,8 @@ impl VideoStore {
             let _ = fs::remove_file(self.mp4_path(id));
             let _ = fs::remove_file(self.json_path(id));
         } else {
-            self.sweep();
+            self.record_written_bytes(mp4_bytes.len() as u64 + json_bytes as u64);
+            self.maybe_sweep();
         }
     }
 
@@ -314,7 +351,7 @@ impl VideoStore {
             code: code.to_owned(),
             message,
         });
-        let _ = self.write_record(&record);
+        let json_bytes = self.write_record(&record).ok();
 
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         active.remove(id);
@@ -323,6 +360,9 @@ impl VideoStore {
         if deleted.load(Ordering::Acquire) {
             let _ = fs::remove_file(self.mp4_path(id));
             let _ = fs::remove_file(self.json_path(id));
+        } else if let Some(n) = json_bytes {
+            self.record_written_bytes(n as u64);
+            self.maybe_sweep();
         }
     }
 
@@ -376,7 +416,10 @@ impl VideoStore {
             if let Some(job) = active.remove(id) {
                 job.deleted.store(true, Ordering::Release);
                 job.cancel_flag.store(true, Ordering::Release);
-                job.cancel_notify.notify_waiters();
+                // `drive_video_job` is the sole waiter; `notify_one()` stores a permit so
+                // a cancellation racing before the waiter's first `notified().await` poll
+                // cannot be lost.
+                job.cancel_notify.notify_one();
                 true
             } else {
                 false
@@ -387,88 +430,146 @@ impl VideoStore {
         active_removed || mp4_removed || json_removed
     }
 
+    fn record_written_bytes(&self, bytes: u64) {
+        let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.tracked_bytes = state.tracked_bytes.saturating_add(bytes);
+        if state.sweeping {
+            state.added_during_sweep = state.added_during_sweep.saturating_add(bytes);
+        }
+    }
+
+    fn maybe_sweep(&self) {
+        {
+            let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.sweeping {
+                return;
+            }
+            let over_budget = self.max_bytes > 0 && state.tracked_bytes > self.max_bytes;
+            let ttl_due = self.ttl > Duration::ZERO
+                && state
+                    .last_sweep
+                    .is_none_or(|t| t.elapsed() >= VIDEO_SWEEP_INTERVAL.min(self.ttl));
+            if !over_budget && !ttl_due {
+                return;
+            }
+            state.sweeping = true;
+            state.added_during_sweep = 0;
+        }
+        self.run_sweep_locked();
+    }
+
     pub(super) fn sweep(&self) {
-        let active_ids: std::collections::HashSet<String> = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
+        {
+            let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.sweeping {
+                return;
+            }
+            state.sweeping = true;
+            state.added_during_sweep = 0;
+        }
+        self.run_sweep_locked();
+    }
 
-        let now = SystemTime::now();
-        let mut entries: Vec<(String, u64, SystemTime)> = Vec::new();
-        let mut seen_json: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut mp4_ids: Vec<String> = Vec::new();
-        let Ok(read_dir) = fs::read_dir(&self.dir) else {
-            return;
+    fn run_sweep_locked(&self) {
+        let mut guard = SweepGuard {
+            state: &self.sweep_state,
+            disarmed: false,
         };
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
+        loop {
+            let active_ids: std::collections::HashSet<String> = self
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+
+            let now = SystemTime::now();
+            let mut entries: Vec<(String, u64, SystemTime)> = Vec::new();
+            let mut seen_json: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut mp4_ids: Vec<String> = Vec::new();
+            let Ok(read_dir) = fs::read_dir(&self.dir) else {
+                return;
             };
-            if name.contains(".tmp.") {
-                continue;
-            }
-            if let Some(id) = name.strip_suffix(".mp4") {
-                if !active_ids.contains(id) {
-                    mp4_ids.push(id.to_owned());
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.contains(".tmp.") {
+                    continue;
                 }
-                continue;
-            }
-            let Some(id) = name.strip_suffix(".json") else {
-                continue;
-            };
-            if active_ids.contains(id) {
-                continue;
-            }
-            seen_json.insert(id.to_owned());
-            let json_meta = fs::metadata(&path).ok();
-            let mp4_path = self.mp4_path(id);
-            let mp4_meta = fs::metadata(&mp4_path).ok();
-            let mtime = mp4_meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .or_else(|| json_meta.as_ref().and_then(|m| m.modified().ok()))
-                .unwrap_or(UNIX_EPOCH);
+                if let Some(id) = name.strip_suffix(".mp4") {
+                    if !active_ids.contains(id) {
+                        mp4_ids.push(id.to_owned());
+                    }
+                    continue;
+                }
+                let Some(id) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if active_ids.contains(id) {
+                    continue;
+                }
+                seen_json.insert(id.to_owned());
+                let json_meta = fs::metadata(&path).ok();
+                let mp4_path = self.mp4_path(id);
+                let mp4_meta = fs::metadata(&mp4_path).ok();
+                let mtime = mp4_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .or_else(|| json_meta.as_ref().and_then(|m| m.modified().ok()))
+                    .unwrap_or(UNIX_EPOCH);
 
-            let expired = self.ttl > Duration::ZERO
-                && now
-                    .duration_since(mtime)
-                    .is_ok_and(|age| age > self.ttl);
-            if expired {
-                let _ = fs::remove_file(&mp4_path);
-                let _ = fs::remove_file(&path);
+                let expired = self.ttl > Duration::ZERO
+                    && now
+                        .duration_since(mtime)
+                        .is_ok_and(|age| age > self.ttl);
+                if expired {
+                    let _ = fs::remove_file(&mp4_path);
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+
+                let size = json_meta.map_or(0, |m| m.len()) + mp4_meta.map_or(0, |m| m.len());
+                entries.push((id.to_owned(), size, mtime));
+            }
+            // Remove orphaned `.mp4` files that lack a `.json` index and are not active.
+            for id in mp4_ids {
+                if !seen_json.contains(&id) {
+                    let _ = fs::remove_file(self.mp4_path(&id));
+                }
+            }
+
+            let mut total_bytes: u64 = entries.iter().map(|(_, sz, _)| *sz).sum();
+            if self.max_bytes > 0 && total_bytes > self.max_bytes {
+                // Evict oldest artifacts first until total size fits under max_bytes.
+                entries.sort_by_key(|(_, _, mtime)| *mtime);
+                for (id, size, _) in entries {
+                    if total_bytes <= self.max_bytes {
+                        break;
+                    }
+                    let _ = fs::remove_file(self.mp4_path(&id));
+                    let _ = fs::remove_file(self.json_path(&id));
+                    total_bytes = total_bytes.saturating_sub(size);
+                }
+            }
+
+            let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                state.sweep_count += 1;
+            }
+            let added = state.added_during_sweep;
+            state.added_during_sweep = 0;
+            state.tracked_bytes = total_bytes.saturating_add(added);
+            state.last_sweep = Some(Instant::now());
+            if added > 0 && self.max_bytes > 0 && state.tracked_bytes > self.max_bytes {
                 continue;
             }
-
-            let size = json_meta.map_or(0, |m| m.len()) + mp4_meta.map_or(0, |m| m.len());
-            entries.push((id.to_owned(), size, mtime));
-        }
-        // Remove orphaned `.mp4` files that lack a `.json` index and are not active.
-        for id in mp4_ids {
-            if !seen_json.contains(&id) {
-                let _ = fs::remove_file(self.mp4_path(&id));
-            }
-        }
-
-        if self.max_bytes == 0 {
-            return;
-        }
-        let mut total_bytes: u64 = entries.iter().map(|(_, sz, _)| *sz).sum();
-        if total_bytes <= self.max_bytes {
-            return;
-        }
-        // Evict oldest artifacts first until total size fits under max_bytes.
-        entries.sort_by_key(|(_, _, mtime)| *mtime);
-        for (id, size, _) in entries {
-            if total_bytes <= self.max_bytes {
-                break;
-            }
-            let _ = fs::remove_file(self.mp4_path(&id));
-            let _ = fs::remove_file(self.json_path(&id));
-            total_bytes = total_bytes.saturating_sub(size);
+            state.sweeping = false;
+            guard.disarmed = true;
+            break;
         }
     }
 }
@@ -625,7 +726,7 @@ fn decode_video_object(
     for field in UNSUPPORTED_STANDARD_VIDEO_FIELDS {
         if let Some(value) = object.get(field)
             && !value.is_null()
-            && value != &Value::Bool(false)
+            && !(field == "stream" && value == &Value::Bool(false))
         {
             return Err(Error::admission(
                 AdmissionError::Feature,
@@ -832,6 +933,11 @@ async fn parse_multipart_video_request(
                 })?;
                 Value::Number(n.into())
             }
+            "stream" => match text.trim() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => Value::String(text.to_owned()),
+            },
             "core_parameters" => serde_json::from_str::<Value>(text).map_err(|e| {
                 Error::admission(
                     AdmissionError::Invalid,
@@ -1279,46 +1385,62 @@ pub(super) async fn create(
         error: None,
     };
 
+    match register_and_spawn_video_job(store, record.clone(), generation, ingress).await {
+        Ok(()) => images::with_request_id(Json(record).into_response(), &req_id),
+        Err(err) => images::rejection(&state, &req_id, "storage", err),
+    }
+}
+
+async fn register_and_spawn_video_job(
+    store: Arc<VideoStore>,
+    record: VideoJobRecord,
+    generation: DiffusionGeneration,
+    ingress: Arc<OwnedSemaphorePermit>,
+) -> Result<()> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
-    let reg_store = store.clone();
-    let reg_record = record.clone();
-    let reg_cancel_flag = cancel_flag.clone();
-    let reg_cancel_notify = cancel_notify.clone();
-    let deleted = match tokio::task::spawn_blocking(move || {
-        reg_store.register_active(reg_record, reg_cancel_flag, reg_cancel_notify)
-    })
-    .await
-    {
-        Ok(Ok(flag)) => flag,
-        Ok(Err(err)) => {
-            generation.cancel();
-            return images::rejection(
-                &state,
-                &req_id,
-                "storage",
-                Error::execution(
+    let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    let job_id = record.id.clone();
+    // Run registration inside the spawned driver task so a client disconnect while
+    // `register_active` is awaiting disk sync still cancels `generation` and unlinks
+    // the job rather than leaving an orphaned entry in `store.active`.
+    tokio::spawn(async move {
+        let reg_store = store.clone();
+        let reg_cancel_flag = cancel_flag.clone();
+        let reg_cancel_notify = cancel_notify.clone();
+        let reg_result = tokio::task::spawn_blocking(move || {
+            reg_store.register_active(record, reg_cancel_flag, reg_cancel_notify)
+        })
+        .await;
+        let deleted = match reg_result {
+            Ok(Ok(flag)) => flag,
+            Ok(Err(err)) => {
+                generation.cancel();
+                let _ = reg_tx.send(Err(Error::execution(
                     ExecutionError::State,
                     format!("failed to persist initial video job metadata: {err}"),
-                ),
-            );
-        }
-        Err(_) => {
-            generation.cancel();
-            return images::rejection(
-                &state,
-                &req_id,
-                "storage",
-                Error::execution(
+                )));
+                return;
+            }
+            Err(_) => {
+                generation.cancel();
+                let _ = reg_tx.send(Err(Error::execution(
                     ExecutionError::Worker,
                     "video metadata persistence worker failed",
-                ),
-            );
+                )));
+                return;
+            }
+        };
+        if reg_tx.send(Ok(())).is_err() {
+            generation.cancel();
+            let cleanup_store = store.clone();
+            let cleanup_id = job_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_store.delete(&cleanup_id);
+            })
+            .await;
+            return;
         }
-    };
-
-    let job_id = req_id.clone();
-    tokio::spawn(async move {
         drive_video_job(
             store,
             job_id,
@@ -1331,7 +1453,13 @@ pub(super) async fn create(
         .await;
     });
 
-    images::with_request_id(Json(record).into_response(), &req_id)
+    match reg_rx.await {
+        Ok(res) => res,
+        Err(_) => Err(Error::execution(
+            ExecutionError::Worker,
+            "video job registration task terminated unexpectedly",
+        )),
+    }
 }
 
 async fn fail_job_blocking(
@@ -1526,41 +1654,71 @@ pub(super) async fn delete(
     .into_response()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ByteRange {
+    /// Valid single byte range `[start, end]` inclusive.
+    Satisfiable(u64, u64),
+    /// Syntactically valid byte range outside `0..total` (responds with `416`).
+    Unsatisfiable,
+    /// Syntactically invalid or unsupported multi-range header (ignored per RFC 9110 §14.2).
+    Ignored,
+}
+
 /// Parse a single HTTP byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`)
-/// against a file of length `total`.
-pub(super) fn parse_byte_range(header_value: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
-    }
-    let spec = header_value.trim().strip_prefix("bytes=")?;
+/// against a file of length `total` per RFC 9110 §14.1.2 and §14.2.
+pub(super) fn parse_byte_range(header_value: &str, total: u64) -> ByteRange {
+    let Some(spec) = header_value.trim().strip_prefix("bytes=") else {
+        return ByteRange::Ignored;
+    };
     if spec.contains(',') {
-        return None;
+        return ByteRange::Ignored;
     }
-    let (start_s, end_s) = spec.split_once('-')?;
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return ByteRange::Ignored;
+    };
     let start_s = start_s.trim();
     let end_s = end_s.trim();
     if start_s.is_empty() {
-        let suffix: u64 = end_s.parse().ok()?;
-        if suffix == 0 {
-            return None;
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ByteRange::Ignored;
+        };
+        if suffix == 0 || total == 0 {
+            return ByteRange::Unsatisfiable;
         }
         let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
+        return ByteRange::Satisfiable(start, total - 1);
     }
-    let start: u64 = start_s.parse().ok()?;
-    if start >= total {
-        return None;
-    }
-    let end = if end_s.is_empty() {
-        total - 1
-    } else {
-        let e: u64 = end_s.parse().ok()?;
-        if e < start {
-            return None;
-        }
-        e.min(total - 1)
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ByteRange::Ignored;
     };
-    Some((start, end))
+    if !end_s.is_empty() {
+        let Ok(e) = end_s.parse::<u64>() else {
+            return ByteRange::Ignored;
+        };
+        if e < start {
+            return ByteRange::Ignored;
+        }
+        if start >= total {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Satisfiable(start, e.min(total - 1));
+    }
+    if start >= total {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Satisfiable(start, total - 1)
+}
+
+enum ContentPlan {
+    Stream {
+        status: StatusCode,
+        total: u64,
+        range: Option<(u64, u64)>,
+        file: fs::File,
+    },
+    RangeNotSatisfiable {
+        total: u64,
+    },
 }
 
 /// Handler for `GET /v1/videos/{id}/content`.
@@ -1623,30 +1781,53 @@ pub(super) async fn content(
             .len();
 
         if let Some(ref rh) = range_header {
-            let Some((start, end)) = parse_byte_range(rh, total) else {
-                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, total, None, None));
-            };
-            file.seek(SeekFrom::Start(start)).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to seek video file: {e}"),
-                )
-            })?;
-            Ok((StatusCode::PARTIAL_CONTENT, total, Some((start, end)), Some(file)))
+            match parse_byte_range(rh, total) {
+                ByteRange::Satisfiable(start, end) => {
+                    file.seek(SeekFrom::Start(start)).map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to seek video file: {e}"),
+                        )
+                    })?;
+                    Ok(ContentPlan::Stream {
+                        status: StatusCode::PARTIAL_CONTENT,
+                        total,
+                        range: Some((start, end)),
+                        file,
+                    })
+                }
+                ByteRange::Unsatisfiable => Ok(ContentPlan::RangeNotSatisfiable { total }),
+                ByteRange::Ignored => Ok(ContentPlan::Stream {
+                    status: StatusCode::OK,
+                    total,
+                    range: None,
+                    file,
+                }),
+            }
         } else {
-            Ok((StatusCode::OK, total, None, Some(file)))
+            Ok(ContentPlan::Stream {
+                status: StatusCode::OK,
+                total,
+                range: None,
+                file,
+            })
         }
     })
     .await;
 
     match result {
-        Ok(Ok((StatusCode::RANGE_NOT_SATISFIABLE, total, _, _))) => Response::builder()
+        Ok(Ok(ContentPlan::RangeNotSatisfiable { total })) => Response::builder()
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
             .header(header::CONTENT_RANGE, format!("bytes */{total}"))
             .header(header::ACCEPT_RANGES, "bytes")
             .body(Body::empty())
             .unwrap(),
-        Ok(Ok((status, total, range, Some(file)))) => {
+        Ok(Ok(ContentPlan::Stream {
+            status,
+            total,
+            range,
+            file,
+        })) => {
             let content_len = match range {
                 Some((start, end)) => end - start + 1,
                 None => total,
@@ -1701,11 +1882,6 @@ pub(super) async fn content(
             };
             builder.body(Body::from_stream(stream)).unwrap()
         }
-        Ok(Ok((_, _, _, None))) => http::error(
-            Protocol::Chat,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "missing video file handle",
-        ),
         Ok(Err((status, message))) => http::error(Protocol::Chat, status, message),
         Err(_) => http::error(
             Protocol::Chat,
@@ -1798,7 +1974,8 @@ mod tests {
             std::process::id(),
             images::os_random_seed()
         ));
-        let store = VideoStore::open(dir.clone(), 1024, Duration::from_secs(3600)).unwrap();
+        let store =
+            VideoStore::open_with_limits(dir.clone(), 1024, Duration::from_secs(3600)).unwrap();
 
         // Persist an in-progress record directly, then reopen to verify startup recovery.
         let stale = VideoJobRecord {
@@ -1816,7 +1993,8 @@ mod tests {
         store.write_record(&stale).unwrap();
         drop(store);
 
-        let reopened = VideoStore::open(dir.clone(), 1200, Duration::from_secs(3600)).unwrap();
+        let reopened =
+            VideoStore::open_with_limits(dir.clone(), 1200, Duration::from_secs(3600)).unwrap();
         let recovered = reopened.get("vid_stale").unwrap();
         assert_eq!(recovered.status, VideoJobStatus::Failed);
         assert_eq!(recovered.error.unwrap().code, "server_restarted");
@@ -1880,14 +2058,20 @@ mod tests {
 
     #[test]
     fn parses_http_byte_ranges() {
-        assert_eq!(parse_byte_range("bytes=0-99", 500), Some((0, 99)));
-        assert_eq!(parse_byte_range("bytes=5-5", 500), Some((5, 5)));
-        assert_eq!(parse_byte_range("bytes=100-", 500), Some((100, 499)));
-        assert_eq!(parse_byte_range("bytes=-50", 500), Some((450, 499)));
-        assert_eq!(parse_byte_range("bytes=0-9999", 500), Some((0, 499)));
-        assert_eq!(parse_byte_range("bytes=500-600", 500), None);
-        assert_eq!(parse_byte_range("bytes=100-50", 500), None);
-        assert_eq!(parse_byte_range("bytes=0-10, 20-30", 500), None);
+        assert_eq!(parse_byte_range("bytes=0-99", 500), ByteRange::Satisfiable(0, 99));
+        assert_eq!(parse_byte_range("bytes=5-5", 500), ByteRange::Satisfiable(5, 5));
+        assert_eq!(parse_byte_range("bytes=100-", 500), ByteRange::Satisfiable(100, 499));
+        assert_eq!(parse_byte_range("bytes=-50", 500), ByteRange::Satisfiable(450, 499));
+        assert_eq!(parse_byte_range("bytes=0-9999", 500), ByteRange::Satisfiable(0, 499));
+        assert_eq!(parse_byte_range("bytes=500-600", 500), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=500-", 500), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=-0", 500), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=0-", 0), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=100-50", 500), ByteRange::Ignored);
+        assert_eq!(parse_byte_range("bytes=abc", 500), ByteRange::Ignored);
+        assert_eq!(parse_byte_range("bytes=0-10, 20-30", 500), ByteRange::Ignored);
+        assert_eq!(parse_byte_range("items=0-10", 500), ByteRange::Ignored);
     }
 
     fn raw_text_frontend() -> crate::frontend::Frontend {
@@ -2143,7 +2327,7 @@ mod tests {
             std::process::id(),
             images::os_random_seed()
         ));
-        let store = Arc::new(VideoStore::open(dir.clone(), DEFAULT_VIDEO_MAX_BYTES, DEFAULT_VIDEO_TTL).unwrap());
+        let store = Arc::new(VideoStore::open(dir.clone()).unwrap());
         let capabilities = Arc::new(runtime.capabilities().clone());
         let served_names = vec!["video-alias".to_owned()];
         let response_model =
@@ -2404,7 +2588,7 @@ mod tests {
             std::process::id(),
             images::os_random_seed()
         ));
-        let store = VideoStore::open(dir.clone(), DEFAULT_VIDEO_MAX_BYTES, DEFAULT_VIDEO_TTL).unwrap();
+        let store = VideoStore::open(dir.clone()).unwrap();
 
         // 1. Orphaned .mp4 without a .json index must be removed by sweep().
         let orphan_mp4 = dir.join("vid_orphan_001.mp4");
@@ -2433,8 +2617,7 @@ mod tests {
         fs::write(&stale_mp4, vec![0xBBu8; 1024]).unwrap();
         drop(store);
 
-        let reopened =
-            VideoStore::open(dir.clone(), DEFAULT_VIDEO_MAX_BYTES, DEFAULT_VIDEO_TTL).unwrap();
+        let reopened = VideoStore::open(dir.clone()).unwrap();
         assert!(
             !stale_mp4.exists(),
             "recover_on_startup() must remove leftover .mp4 for interrupted jobs"
@@ -2561,9 +2744,25 @@ mod tests {
         .await;
         assert_eq!(st, 415);
 
-        // 4. Unsupported standard fields (e.g. n, quality, stream) must be rejected with 400.
+        // 4. Invalid / multi-range Range headers are ignored per RFC 9110 §14.2 (200 OK).
+        for bad_range in ["bytes=abc", "bytes=0-10, 20-30"] {
+            let (st, _, full_body) = http_call(
+                addr,
+                "GET",
+                &format!("/v1/videos/{id}/content"),
+                &[("Range", bad_range)],
+                &[],
+            )
+            .await;
+            assert_eq!(st, 200, "expected 200 for ignored Range '{bad_range}'");
+            assert_eq!(full_body, big_payload);
+        }
+
+        // 5. Unsupported standard fields (including `"n": false`) are rejected with 400;
+        // both JSON `"stream": false` and multipart `stream=false` are accepted.
         for field_body in [
             json!({ "prompt": "a cat", "n": 2 }),
+            json!({ "prompt": "a cat", "n": false }),
             json!({ "prompt": "a cat", "quality": "high" }),
             json!({ "prompt": "a cat", "stream": true }),
         ] {
@@ -2579,7 +2778,215 @@ mod tests {
             assert_eq!(st, 400, "expected 400 for {field_body}");
         }
 
+        let mp_stream_false = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\nfalse\r\n--{boundary}--\r\n"
+        );
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )],
+            mp_stream_false.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let mp_stream_true = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--{boundary}--\r\n"
+        );
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )],
+            mp_stream_true.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400);
+
         serving.abort();
+        let _ = runtime.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn video_store_delete_stores_notify_permit_and_skips_unnecessary_sweeps() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-video-store-sweep-{}-{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store =
+            VideoStore::open_with_limits(dir.clone(), 100 * 1024, Duration::from_secs(3600))
+                .unwrap();
+        assert_eq!(store.sweep_state.lock().unwrap().sweep_count, 1);
+
+        // Completing a job well under max_bytes within VIDEO_SWEEP_INTERVAL does not rescan.
+        let rec1 = VideoJobRecord {
+            id: "vid_small_001".into(),
+            object: "video".into(),
+            model: "m".into(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            size: "640x360".into(),
+            seconds: "1".into(),
+            created_at: 100,
+            completed_at: None,
+            error: None,
+        };
+        let del1 = store
+            .register_active(
+                rec1,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .unwrap();
+        store.complete_job("vid_small_001", &vec![0u8; 512], &del1);
+        assert_eq!(
+            store.sweep_state.lock().unwrap().sweep_count,
+            1,
+            "completion under byte budget and sweep interval should skip O(N) directory scan"
+        );
+
+        // Deleting a job before `cancel_notify.notified()` is polled must still wake immediately
+        // via `notify_one()`'s stored permit (closing the lost-wakeup race).
+        let rec2 = VideoJobRecord {
+            id: "vid_cancel_001".into(),
+            object: "video".into(),
+            model: "m".into(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            size: "640x360".into(),
+            seconds: "1".into(),
+            created_at: 101,
+            completed_at: None,
+            error: None,
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let _del2 = store
+            .register_active(rec2, cancel_flag.clone(), cancel_notify.clone())
+            .unwrap();
+        assert!(store.delete("vid_cancel_001"));
+        assert!(cancel_flag.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_millis(50), cancel_notify.notified())
+            .await
+            .expect("delete() must store a Notify permit so an unpolled waiter wakes immediately");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_during_register_active_cancels_and_cleans_up_job() {
+        let (manifest, config) = video_manifest_and_config();
+        let exec_manifest = manifest.clone();
+        let hold_gate = Arc::new(AtomicBool::new(false));
+        let gate_exec = hold_gate.clone();
+        let runtime = Arc::new(
+            super::super::diffusion_runtime::DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                4,
+                16,
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        super::super::diffusion_runtime::tests::MockDiffusionExecutor::new(
+                            exec_manifest,
+                            Arc::new(|_, _, _| Vec::new()),
+                        );
+                    exec.hold_gates
+                        .insert(crate::execution::GraphKind::DiffusionDenoise, gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "flare-video-disconnect-{}-{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store = Arc::new(VideoStore::open(dir.clone()).unwrap());
+        let ingress_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(ingress_sem.clone().acquire_owned().await.unwrap());
+        let mut gens = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![1, 2, 3],
+                prompt_positions: vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]],
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 0,
+                total_steps: 2,
+                seed: 7,
+                core_parameters: CoreParameters::default(),
+            }])
+            .unwrap();
+        let generation = gens.pop().unwrap();
+        let record = VideoJobRecord {
+            id: "vid_disconnect_001".into(),
+            object: "video".into(),
+            model: "m".into(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            size: "640x360".into(),
+            seconds: "1".into(),
+            created_at: 100,
+            completed_at: None,
+            error: None,
+        };
+
+        // Hold `store.active` while polling `register_and_spawn_video_job` once and then
+        // dropping the future (simulating an HTTP client disconnect mid-`register_active`).
+        let active_guard = store.active.lock().unwrap();
+        {
+            let mut fut = Box::pin(register_and_spawn_video_job(
+                store.clone(),
+                record,
+                generation,
+                permit,
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+        }
+        // Wait until `register_active` has written `<id>.json` and is parked on `store.active`.
+        for _ in 0..100 {
+            if dir.join("vid_disconnect_001.json").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(active_guard);
+
+        // The spawned task must detect the dropped `reg_rx`, cancel generation, unlink `.json`,
+        // remove the entry from `store.active`, and release the ingress permit.
+        let mut cleaned = false;
+        for _ in 0..100 {
+            let active_empty = store.active.lock().unwrap().is_empty();
+            let json_gone = !dir.join("vid_disconnect_001.json").exists();
+            let permit_free = ingress_sem.available_permits() == 1;
+            if active_empty && json_gone && permit_free {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cleaned,
+            "client disconnect during register_active must not leak active job, metadata, or ingress permit"
+        );
+        assert!(store.get("vid_disconnect_001").is_none());
+
+        hold_gate.store(true, Ordering::Release);
         let _ = runtime.close();
         let _ = fs::remove_dir_all(&dir);
     }

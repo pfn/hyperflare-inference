@@ -1814,4 +1814,29 @@ fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budge
     let mut tampered_missing = valid.clone();
     tampered_missing.graphs.last_mut().unwrap().output_bindings.remove(0);
     assert!(tampered_missing.validate().is_err());
+
+    // batch_capacity != 1 must be rejected by both bind_video_outputs and validate().
+    let mut batched = base.clone();
+    batched.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(batched.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_batch = valid.clone();
+    tampered_batch.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(tampered_batch.validate().is_err());
 }

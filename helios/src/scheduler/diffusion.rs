@@ -141,9 +141,6 @@ pub enum DiffusionOutputKind {
 pub struct DiffusionResolution {
     pub width: u32,
     pub height: u32,
-    pub channels: u8,
-    pub frames: u32,
-    pub fps: u32,
     pub patch_tokens: u64,
     pub output_kind: DiffusionOutputKind,
 }
@@ -151,6 +148,27 @@ pub struct DiffusionResolution {
 impl DiffusionResolution {
     pub const fn is_video(self) -> bool {
         matches!(self.output_kind, DiffusionOutputKind::Video { .. })
+    }
+
+    pub const fn channels(self) -> u8 {
+        match self.output_kind {
+            DiffusionOutputKind::Image { channels } => channels,
+            DiffusionOutputKind::Video { .. } => 0,
+        }
+    }
+
+    pub const fn frames(self) -> u32 {
+        match self.output_kind {
+            DiffusionOutputKind::Image { .. } => 1,
+            DiffusionOutputKind::Video { frames, .. } => frames,
+        }
+    }
+
+    pub const fn fps(self) -> u32 {
+        match self.output_kind {
+            DiffusionOutputKind::Image { .. } => 0,
+            DiffusionOutputKind::Video { fps, .. } => fps,
+        }
     }
 }
 
@@ -251,9 +269,6 @@ impl DiffusionCatalog {
             resolutions.push(DiffusionResolution {
                 width: variant.width,
                 height: variant.height,
-                channels,
-                frames: 1,
-                fps: 0,
                 patch_tokens: variant.patch_tokens,
                 output_kind: DiffusionOutputKind::Image { channels },
             });
@@ -261,7 +276,7 @@ impl DiffusionCatalog {
             audio_outputs.push(None);
         }
 
-        let mut seen_video_variants = HashSet::with_capacity(capabilities.video_outputs.len());
+        capabilities.validate_unique_video_variants(manifest)?;
         for variant in &capabilities.video_outputs {
             let descriptor = manifest
                 .graphs
@@ -272,18 +287,6 @@ impl DiffusionCatalog {
                     "diffusion catalog video outputs must belong to diffusion_decode graphs".into(),
                 );
             }
-            if !seen_video_variants.insert((
-                variant.width,
-                variant.height,
-                variant.frames,
-                variant.fps,
-            )) {
-                return Err(format!(
-                    "duplicate diffusion video variant {}x{}@{}x{}",
-                    variant.width, variant.height, variant.frames, variant.fps
-                )
-                .into());
-            }
             let res_idx = resolutions.len();
             if decode_graph_to_variant.insert(variant.graph_index, res_idx).is_some() {
                 return Err("diffusion_decode graph declares multiple primary output variants".into());
@@ -291,9 +294,6 @@ impl DiffusionCatalog {
             resolutions.push(DiffusionResolution {
                 width: variant.width,
                 height: variant.height,
-                channels: 0,
-                frames: variant.frames,
-                fps: variant.fps,
                 patch_tokens: variant.patch_tokens,
                 output_kind: DiffusionOutputKind::Video {
                     frames: variant.frames,

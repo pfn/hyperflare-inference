@@ -254,13 +254,14 @@ impl CoreCapabilities {
                     );
                 }
                 let video = &video_outputs[v_idx];
-                // Loose duration bound (0.25x..4x video duration plus 0.5 s slack for latent-hop
-                // padding) catches mismatched sample rates or frame counts early at load time.
+                // Loose duration bound (0.25x video duration minimum, 4x plus 0.5 s upper slack
+                // for latent-hop padding) catches mismatched sample rates or frame counts early
+                // at load time.
                 let video_samples_num = u128::from(video.frames) * u128::from(audio.sample_rate);
                 let audio_samples_scaled =
                     (audio.samples_per_channel as u128) * u128::from(video.fps);
                 let half_sec_scaled = u128::from(audio.sample_rate) * u128::from(video.fps) / 2;
-                let min_scaled = (video_samples_num / 4).saturating_sub(half_sec_scaled);
+                let min_scaled = (video_samples_num / 4).max(1);
                 let max_scaled = video_samples_num
                     .saturating_mul(4)
                     .saturating_add(half_sec_scaled);
@@ -326,6 +327,36 @@ impl CoreCapabilities {
     /// Whether this core exposes at least one servable NV12 video output variant (`/v1/videos`).
     pub fn serves_video(&self) -> bool {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
+    }
+
+    /// Verify every `VIDEO_NV12_U8` variant has a unique
+    /// `(batch_capacity, width, height, frames, fps)` identity in `manifest`.
+    pub fn validate_unique_video_variants(&self, manifest: &ExecutionManifest) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(self.video_outputs.len());
+        for variant in &self.video_outputs {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("video output variant references an unknown graph index")?;
+            if !seen.insert((
+                descriptor.batch_capacity,
+                variant.width,
+                variant.height,
+                variant.frames,
+                variant.fps,
+            )) {
+                return Err(format!(
+                    "duplicate diffusion_decode video variant {}x{}x{}@{} at batch_capacity {}",
+                    variant.width,
+                    variant.height,
+                    variant.frames,
+                    variant.fps,
+                    descriptor.batch_capacity
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     pub fn default_image_output_index(&self) -> Option<usize> {
@@ -644,7 +675,8 @@ mod tests {
         bad_width_manifest.buffers[0].nbytes = frames * nv12_h * 319;
         assert!(CoreCapabilities::from_contract(&contract, &bad_width_manifest).is_err());
 
-        // Grossly mismatched co-emitted audio duration must fail capability derivation.
+        // Grossly mismatched co-emitted audio duration (both too long and too short on <= 2 s clips)
+        // must fail capability derivation.
         let mut bad_audio_manifest = manifest.clone();
         let bad_samples = 240_000usize; // 10 s of 24 kHz audio paired with 1 s of video.
         bad_audio_manifest.buffers[1].shape = vec![1, 2, bad_samples];
@@ -652,8 +684,20 @@ mod tests {
         bad_audio_manifest.buffers[1].nbytes = 2 * bad_samples * 4;
         assert!(CoreCapabilities::from_contract(&contract, &bad_audio_manifest).is_err());
 
+        let mut short_audio_manifest = manifest.clone();
+        let short_samples = 16usize; // 0.67 ms of 24 kHz audio paired with 1 s of video.
+        short_audio_manifest.buffers[1].shape = vec![1, 2, short_samples];
+        short_audio_manifest.buffers[1].strides = vec![2 * short_samples, short_samples, 1];
+        short_audio_manifest.buffers[1].nbytes = 2 * short_samples * 4;
+        assert!(CoreCapabilities::from_contract(&contract, &short_audio_manifest).is_err());
+
         // serves_video() is true for VIDEO_NV12_U8 and false for unimplemented VIDEO_RGB_U8.
         assert!(caps.serves_video());
+        caps.validate_unique_video_variants(&manifest).unwrap();
+        let mut duplicate_video = caps.clone();
+        duplicate_video.video_outputs.push(variant.clone());
+        assert!(duplicate_video.validate_unique_video_variants(&manifest).is_err());
+
         let mut rgb_only = caps.clone();
         rgb_only.video_outputs.clear();
         assert!(rgb_only.produces(Modality::Video));
