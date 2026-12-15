@@ -132,6 +132,9 @@ pub struct ModelConfig {
     /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
     /// `None` means all pages reside in device memory.
     pub device_pages: Option<u32>,
+    /// Token that bears vision features besides the image feature token: the Qwen
+    /// video pad. `None` when the preparation profile defines no second feature token.
+    pub video_feature_token: Option<u32>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -480,6 +483,9 @@ pub fn validate_continuation_prompt_data(
         return Err("prompt arrays violate prepared geometry".into());
     }
     if let Some(layout) = &config.contract.frontend.image_tokens {
+        let feature_bearing = |token: u32| {
+            token == layout.feature_token || config.video_feature_token == Some(token)
+        };
         if data.vision_token_indices.len() != tokens.len()
             || tokens
                 .iter()
@@ -487,7 +493,7 @@ pub fn validate_continuation_prompt_data(
                 .enumerate()
                 .any(|(position, (token, index))| {
                     if position < initial_prompt_tokens {
-                        (*token == layout.feature_token) != (*index >= 0)
+                        feature_bearing(*token) != (*index >= 0)
                     } else {
                         *index != -1
                     }

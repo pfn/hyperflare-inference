@@ -133,14 +133,35 @@ fn warm_up_memcpy2d(_library: &NvdecLibrary) {
 }
 
 /// Retains the primary context of device 0 for the process lifetime; NVDEC
-/// sessions push it around every driver call.
+/// sessions push it around every driver call. A failed retain is not cached:
+/// the next request retries, so transient pressure at first use does not
+/// poison the process.
 fn primary_context() -> Result<*mut c_void> {
-    static CONTEXT: OnceLock<std::result::Result<usize, String>> = OnceLock::new();
-    let retained = CONTEXT.get_or_init(|| unsafe {
-        let library = match libloading::Library::new("libcuda.so.1") {
-            Ok(library) => library,
-            Err(error) => return Err(format!("failed to load libcuda: {error}")),
+    static CONTEXT: std::sync::Mutex<Option<std::result::Result<usize, String>>> =
+        std::sync::Mutex::new(None);
+    let mut cached = CONTEXT.lock().expect("video context lock");
+    if let Some(retained) = &*cached {
+        return match retained {
+            Ok(context) => Ok(*context as *mut c_void),
+            Err(message) => Err(Error::frontend(FrontendError::Input(Failure::new(
+                message.clone(),
+            )))),
         };
+    }
+    let computed = unsafe { retain_primary_context() };
+    if let Ok(context) = computed {
+        *cached = Some(Ok(context));
+    }
+    computed.map(|context| context as *mut c_void).map_err(|message| {
+        Error::frontend(FrontendError::Input(Failure::new(message)))
+    })
+}
+
+unsafe fn retain_primary_context() -> std::result::Result<usize, String> {
+    let library = match libloading::Library::new("libcuda.so.1") {
+        Ok(library) => library,
+        Err(error) => return Err(format!("failed to load libcuda: {error}")),
+    };
         // cuInit, cuDeviceGet, and cuDevicePrimaryCtxRetain_v2 have distinct
         // signatures; bind each through a correctly typed local instead.
         let cu_init: libloading::Symbol<unsafe extern "system" fn(u32) -> i32> =
@@ -148,8 +169,9 @@ fn primary_context() -> Result<*mut c_void> {
                 Ok(symbol) => symbol,
                 Err(error) => return Err(format!("missing cuInit: {error}")),
             };
-        if cu_init(0) != 0 {
-            return Err("cuInit failed".to_owned());
+        let init_result = cu_init(0);
+        if init_result != 0 {
+            return Err(format!("cuInit failed with curesult {init_result}"));
         }
         let device_get: libloading::Symbol<unsafe extern "system" fn(*mut i32, i32) -> i32> =
             match library.get(b"cuDeviceGet\0") {
@@ -169,33 +191,33 @@ fn primary_context() -> Result<*mut c_void> {
                 }
             };
         let mut device = 0i32;
-        if device_get(&mut device, 0) != 0 {
-            return Err("cuDeviceGet failed".to_owned());
+        let device_result = device_get(&mut device, 0);
+        if device_result != 0 {
+            return Err(format!("cuDeviceGet failed with curesult {device_result}"));
         }
         let mut context = std::ptr::null_mut();
-        if retain(&mut context, device) != 0 {
-            return Err("primary context retain failed".to_owned());
+        let retain_result = retain(&mut context, device);
+        if retain_result != 0 {
+            return Err(format!(
+                "primary context retain failed on device {device} with curesult {retain_result}"
+            ));
         }
         let set_current: libloading::Symbol<unsafe extern "system" fn(*mut c_void) -> i32> =
             match library.get(b"cuCtxSetCurrent\0") {
                 Ok(symbol) => symbol,
                 Err(error) => return Err(format!("missing cuCtxSetCurrent: {error}")),
             };
-        if set_current(context) != 0 {
-            return Err("cuCtxSetCurrent failed".to_owned());
+        let set_result = set_current(context);
+        if set_result != 0 {
+            return Err(format!(
+                "cuCtxSetCurrent failed with curesult {set_result}"
+            ));
         }
         // The library handle stays loaded for the process lifetime: the CUDA
         // runtime already holds libcuda, and the retained primary context is
         // never released.
         std::mem::forget(library);
         Ok(context as usize)
-    });
-    match retained {
-        Ok(context) => Ok(*context as *mut c_void),
-        Err(message) => Err(Error::frontend(FrontendError::Input(Failure::new(
-            message.clone(),
-        )))),
-    }
 }
 
 /// Decodes one base64-free MP4 buffer and samples frames at [`SAMPLING_FPS`].

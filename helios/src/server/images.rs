@@ -3054,6 +3054,7 @@ mod tests {
             speculative_token_capacity: 64,
             decode_weight_bytes: 0,
             device_pages: None,
+            video_feature_token: None,
         };
         config.contract.vocabulary = 130;
         config.contract.input_vocabulary = 130;

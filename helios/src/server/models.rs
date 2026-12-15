@@ -462,6 +462,7 @@ mod tests {
             speculative_token_capacity: 512,
             decode_weight_bytes: 0,
             device_pages: None,
+            video_feature_token: None,
         }
     }
 

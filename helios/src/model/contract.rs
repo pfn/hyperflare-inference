@@ -2012,6 +2012,7 @@ mod tests {
             speculative_token_capacity: 0,
             decode_weight_bytes: 0,
             device_pages: None,
+            video_feature_token: None,
         };
         // fit_context preserves prepared_sequence_tokens when page_tokens == 0.
         config.fit_context();
