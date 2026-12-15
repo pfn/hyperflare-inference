@@ -3575,6 +3575,7 @@ mod tests {
                             .collect();
                         s.retired.push(RetiredRequest {
                             image_slot: None,
+            audio_slot: None,
                             pages: tail,
                             snapshots: [Some(snap), None, None, None, None],
                             slot: 0,

@@ -16,7 +16,7 @@ use crate::{
 #[test]
 fn prompt_scoring_recognizes_features_without_protected_image_spans() {
     let data = PromptData { positions: vec![], vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
-        spans: vec![4..5] };
+        spans: vec![4..5], ..PromptData::default() };
     assert!(!data.is_image_position(0));
     assert!(data.is_image_position(1));
     assert!(data.is_image_position(2));
@@ -2764,6 +2764,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(4),
         vision_token_indices: vec![-1, 0, 1, -1],
         spans: vec![],
+            ..PromptData::default()
     };
     validate_prompt_data(&cfg, &initial_tokens, &initial_data).unwrap();
 
@@ -2772,6 +2773,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(4),
         vision_token_indices: vec![-1, -1, 1, -1],
         spans: vec![],
+            ..PromptData::default()
     };
     assert!(validate_prompt_data(&cfg, &initial_tokens, &unindexed_initial).is_err());
 
@@ -2781,6 +2783,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(6),
         vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
         spans: vec![],
+            ..PromptData::default()
     };
     assert!(validate_prompt_data(&cfg, &cont_tokens, &cont_data).is_err());
     validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 4).unwrap();
@@ -2808,6 +2811,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(6),
         vision_token_indices: vec![-1, -1, 1, -1, -1, -1],
         spans: vec![],
+            ..PromptData::default()
     };
     assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_prefix, 4).is_err());
 
@@ -2816,6 +2820,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(6),
         vision_token_indices: vec![-1, 0, 1, -1, -1, 2],
         spans: vec![],
+            ..PromptData::default()
     };
     assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_suffix_index, 4).is_err());
 
@@ -2844,6 +2849,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(10),
         vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
         spans: vec![1..5],
+            ..PromptData::default()
     };
     assert!(validate_prompt_data(&cfg, &span_tokens, &span_data).is_err());
     validate_continuation_prompt_data(&cfg, &span_tokens, &span_data, 6).unwrap();
@@ -2858,6 +2864,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: positions(10),
         vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
         spans: vec![1..5, 6..10],
+        ..PromptData::default()
     };
     assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
 }

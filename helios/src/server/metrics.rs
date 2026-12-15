@@ -237,7 +237,7 @@ pub(super) struct Metrics {
     replay_gpu_ns: AtomicU64,
     replay_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
-    launches: [AtomicU64; 12],
+    launches: [AtomicU64; 13],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -442,6 +442,7 @@ impl Metrics {
             GraphKind::DiffusionEncode => 9,
             GraphKind::DiffusionDenoise => 10,
             GraphKind::DiffusionDecode => 11,
+            GraphKind::AudioEncode => 12,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
@@ -1348,6 +1349,7 @@ impl Metrics {
             "diffusion_encode",
             "diffusion_denoise",
             "diffusion_decode",
+            "audio_encode",
         ]
         .into_iter()
         .zip(&self.launches)

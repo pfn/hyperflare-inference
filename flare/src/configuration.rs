@@ -85,6 +85,7 @@ pub struct Paths {
     pub prefix_cache: Option<String>,
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
+    pub audio_voices_dir: Option<String>,
 }
 
 impl Configuration {
@@ -175,6 +176,10 @@ impl Configuration {
     /// Directory storing `/v1/videos` job records and completed MP4 clips.
     pub fn video_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.video_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+    /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
+    pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
     }
 
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {

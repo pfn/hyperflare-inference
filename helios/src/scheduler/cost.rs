@@ -744,7 +744,8 @@ fn kind_index(kind: GraphKind) -> Option<usize> {
         GraphKind::Vision => Some(10),
         GraphKind::DiffusionEncode
         | GraphKind::DiffusionDenoise
-        | GraphKind::DiffusionDecode => None,
+        | GraphKind::DiffusionDecode
+        | GraphKind::AudioEncode => None,
     }
 }
 

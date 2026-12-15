@@ -391,6 +391,7 @@ impl RequestScheduler {
             RequestPhase::Initialize => GraphKind::Init,
             RequestPhase::Restore => GraphKind::Restore,
             RequestPhase::Vision => GraphKind::Vision,
+            RequestPhase::AudioEncode => GraphKind::AudioEncode,
             RequestPhase::Prefill => request.prefill_kind(),
             RequestPhase::Resume => GraphKind::Resume,
             RequestPhase::Decode if self.speculative_widths.is_empty() => GraphKind::Decode,
@@ -1145,8 +1146,11 @@ impl RequestScheduler {
     fn following_kind(&self, r: &LiveRequest, kind: GraphKind) -> Option<GraphKind> {
         let phase = match kind {
             GraphKind::Snapshot => r.boundary_capture?.resume,
-            GraphKind::Init | GraphKind::Restore | GraphKind::Vision => {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Vision | GraphKind::AudioEncode => {
                 if r.vision_patches.len() > usize::from(kind == GraphKind::Vision) {
+                    return None;
+                }
+                if r.audio_encode_pending && kind != GraphKind::AudioEncode {
                     return None;
                 }
                 if r.consumed_tokens == r.prompt_tokens as u64 {
@@ -1180,7 +1184,11 @@ impl RequestScheduler {
     ) -> Option<(u64, ValueRate)> {
         if !matches!(
             kind,
-            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+            GraphKind::Init
+                | GraphKind::Restore
+                | GraphKind::Snapshot
+                | GraphKind::Vision
+                | GraphKind::AudioEncode
         ) {
             return None;
         }
@@ -2431,6 +2439,7 @@ impl RequestScheduler {
             GraphKind::TerminalPrefill,
             GraphKind::ScoredPrefill,
             GraphKind::Vision,
+            GraphKind::AudioEncode,
             GraphKind::Init,
             GraphKind::Restore,
             GraphKind::Snapshot,
@@ -2456,6 +2465,10 @@ impl RequestScheduler {
                         output, kind, 1, capacity, mask, values, age_price, discovery, &mut curves,
                     );
                 }
+            } else if kind == GraphKind::AudioEncode {
+                self.add_candidate(
+                    output, kind, 1, 1, mask, values, age_price, discovery, &mut curves,
+                );
             } else if kind == GraphKind::Speculative {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &capacity in widths {

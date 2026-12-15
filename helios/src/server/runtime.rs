@@ -94,6 +94,11 @@ pub enum GenerationEvent {
     Token(u32),
     LogprobToken(crate::execution::TokenLogprobs),
     Protocol(Vec<crate::output::Piece>),
+    AudioChunk {
+        sample_rate: u32,
+        channels: u8,
+        planar: Vec<f32>,
+    },
     PromptLogprobs { start: usize, tokens: Vec<u32>, values: Vec<Option<crate::execution::PromptLogprobs>> },
     ObservedToken {
         token: u32,
@@ -1533,6 +1538,13 @@ impl ModelRuntime {
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
                     }
+                    let audio_slots = worker_config
+                        .contract
+                        .audio_input
+                        .effective_feature_slots(worker_config.limits.max_active);
+                    if audio_slots > 0 {
+                        scheduler.set_audio_input_slots(audio_slots);
+                    }
                     if let Some(catalog) = &worker_diffusion_catalog {
                         scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
                     } else {
@@ -2250,6 +2262,7 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    audio_outputs: Vec<crate::model::AudioOutputVariant>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
@@ -2343,6 +2356,7 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            audio_outputs: Vec::new(),
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
@@ -2427,6 +2441,20 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    if self.audio_outputs.is_empty()
+                        && self.config.contract.graphs.iter().any(|g| {
+                            g.outputs
+                                .iter()
+                                .any(|o| o.kind == crate::model::contract::OutputKind::AudioPcmF32)
+                        })
+                    {
+                        if let Ok(caps) = crate::model::CoreCapabilities::from_contract(
+                            &self.config.contract,
+                            executor.manifest(),
+                        ) {
+                            self.audio_outputs = caps.audio_outputs;
+                        }
+                    }
                     self.complete(kind, completion)?;
                 }
                 progress = true;
@@ -2716,6 +2744,20 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    if self.audio_outputs.is_empty()
+                        && self.config.contract.graphs.iter().any(|g| {
+                            g.outputs
+                                .iter()
+                                .any(|o| o.kind == crate::model::contract::OutputKind::AudioPcmF32)
+                        })
+                    {
+                        if let Ok(caps) = crate::model::CoreCapabilities::from_contract(
+                            &self.config.contract,
+                            executor.manifest(),
+                        ) {
+                            self.audio_outputs = caps.audio_outputs;
+                        }
+                    }
                     self.complete(kind, completion)?;
                 }
                 progress = true;
@@ -3443,6 +3485,21 @@ impl<'a> Worker<'a> {
                 incoming.fail(error);
                 continue;
             }
+            if incoming.prompt.data.audio_reference.is_some() {
+                if let Err(error) = self.scheduler.assign_audio_input(handle) {
+                    self.scheduler.cancel(handle)?;
+                    if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                    } else {
+                        incoming.fail(error);
+                    }
+                    continue;
+                }
+            }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
             for image in incoming
                 .prompt
@@ -3774,6 +3831,66 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        if let Some(audio_variant) = self
+            .audio_outputs
+            .iter()
+            .find(|v| v.graph_index == completion.graph_index)
+            .cloned()
+        {
+            let readback = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == audio_variant.buffer);
+            let channels = audio_variant.channels as usize;
+            let max_samples = audio_variant.max_samples_per_step;
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                if !matches!(record.status, 1 | 2) {
+                    continue;
+                }
+                let count = record.validate_audio_output_samples(max_samples)?;
+                if count == 0 {
+                    continue;
+                }
+                let rb = readback.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Completion,
+                        format!(
+                            "missing AUDIO_PCM_F32 readback buffer {:?}",
+                            audio_variant.buffer
+                        ),
+                    )
+                })?;
+                let lane_elems = channels
+                    .checked_mul(max_samples)
+                    .ok_or("audio output geometry overflow")?;
+                let lane_base = row
+                    .checked_mul(lane_elems)
+                    .ok_or("audio output lane offset overflow")?;
+                let mut planar = Vec::with_capacity(channels * count);
+                for ch in 0..channels {
+                    let ch_base = (lane_base + ch * max_samples) * 4;
+                    let ch_end = ch_base + count * 4;
+                    let slice = rb.bytes.get(ch_base..ch_end).ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Completion,
+                            "AUDIO_PCM_F32 readback shorter than declared geometry",
+                        )
+                    })?;
+                    for chunk in slice.chunks_exact(4) {
+                        planar.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+                if let Some(active) = self.active.get_mut(slot).and_then(Option::as_mut) {
+                    active.incoming.emit(GenerationEvent::AudioChunk {
+                        sample_rate: audio_variant.sample_rate,
+                        channels: audio_variant.channels,
+                        planar,
+                    });
+                }
+            }
+        }
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
@@ -5057,6 +5174,24 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if step.kind == GraphKind::AudioEncode {
+            let slot = step.lanes[0].request.slot as usize;
+            let request = self.active[slot]
+                .as_ref()
+                .ok_or("missing active audio_encode request")?;
+            let audio_slot = self
+                .scheduler
+                .request(request.request)?
+                .audio_slot
+                .ok_or("audio_encode request lacks an audio feature slot")?;
+            let audio = request
+                .incoming
+                .prompt
+                .data
+                .audio_reference
+                .as_ref()
+                .ok_or("audio_encode request lacks reference audio")?;
+            inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
         } else {
             crate::model::pack_inputs(
                 inputs,

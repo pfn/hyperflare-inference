@@ -243,8 +243,10 @@ pub fn metadata() -> PreparedContract {
             message_end_markers: vec![],
             prefix_boundary: None,
             image_tokens: None,
+                speech: None,
         },
         core_parameters: vec![],
+        audio_input: Default::default(),
     }
 }
 

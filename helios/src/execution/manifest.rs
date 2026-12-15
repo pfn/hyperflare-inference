@@ -82,6 +82,7 @@ pub enum GraphKind {
     DiffusionEncode,
     DiffusionDenoise,
     DiffusionDecode,
+    AudioEncode,
 }
 
 impl GraphKind {
@@ -158,6 +159,7 @@ impl TryFrom<&str> for GraphKind {
             "diffusion_encode" => Ok(Self::DiffusionEncode),
             "diffusion_denoise" => Ok(Self::DiffusionDenoise),
             "diffusion_decode" => Ok(Self::DiffusionDecode),
+            "audio_encode" => Ok(Self::AudioEncode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),

@@ -10883,6 +10883,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         let held_page = s.free_pages.pop_first().unwrap();
         s.retired.push(RetiredRequest {
             image_slot: None,
+            audio_slot: None,
             pages: vec![held_page],
             snapshots: [None; 5],
             slot: 3,

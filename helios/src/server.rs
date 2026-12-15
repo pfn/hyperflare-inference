@@ -25,6 +25,7 @@ mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
 mod stops;
+mod audio;
 mod videos;
 mod websocket;
 #[cfg(feature = "runtime-core")]
@@ -109,7 +110,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
-    routing::{MethodRouter, get, post},
+    routing::{MethodRouter, delete, get, post},
 };
 use serde_json::{Value, json};
 use std::{
@@ -148,6 +149,9 @@ pub struct ServerConfig {
     /// Directory storing `/v1/videos` job records and completed MP4 clips.
     /// Defaults to a per-process temporary directory when unset by the caller.
     pub video_dir: Option<std::path::PathBuf>,
+    /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
+    /// Defaults to a per-process temporary directory when unset by the caller.
+    pub audio_voices_dir: Option<std::path::PathBuf>,
     /// Maximum total bytes retained on disk for completed `/v1/videos` MP4 files.
     pub video_max_bytes: u64,
     /// Maximum retention age for `/v1/videos` job records and MP4 files.
@@ -170,6 +174,7 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             video_dir: None,
+            audio_voices_dir: None,
             video_max_bytes: videos::DEFAULT_VIDEO_MAX_BYTES,
             video_ttl: videos::DEFAULT_VIDEO_TTL,
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
@@ -181,7 +186,7 @@ impl Default for ServerConfig {
 pub(crate) enum ServingRuntime {
     Text {
         model: Arc<ModelRuntime>,
-        grammar: Arc<crate::grammar::GrammarCompiler>,
+        grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
     },
     Diffusion(Arc<DiffusionRuntime>),
 }
@@ -357,6 +362,7 @@ struct HttpState {
     api_key: Option<String>,
     served_names: Vec<String>,
     videos: Option<Arc<videos::VideoStore>>,
+    voice_store: Option<Arc<audio::VoiceStore>>,
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
@@ -387,11 +393,16 @@ impl HttpState {
             ));
         }
         match &self.runtime {
-            ServingRuntime::Text { model, grammar } => Ok((model, grammar)),
-            ServingRuntime::Diffusion(_) => Err(Error::admission(
-                AdmissionError::Feature,
-                "text generation is not supported by this model core",
-            )),
+            ServingRuntime::Text {
+                model,
+                grammar: Some(grammar),
+            } => Ok((model, grammar)),
+            ServingRuntime::Text { grammar: None, .. } | ServingRuntime::Diffusion(_) => {
+                Err(Error::admission(
+                    AdmissionError::Feature,
+                    "text generation is not supported by this model core",
+                ))
+            }
         }
     }
 
@@ -598,6 +609,14 @@ impl Server {
                 config.video_ttl,
             )?))
         };
+        let voice_store = if capabilities.speech.as_ref().is_some_and(|s| s.voice_cloning) {
+            let dir = config.audio_voices_dir.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("flare-voices-{}-{run:x}", std::process::id()))
+            });
+            Some(Arc::new(audio::VoiceStore::new(dir)?))
+        } else {
+            None
+        };
         config.validate_thinking_budget(&frontend, &model)?;
         let ingress_capacity = config
             .queue_capacity
@@ -622,14 +641,18 @@ impl Server {
                 )?
             }))
         } else {
-            let delimiters =
-                crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-            let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
-                frontend.tokenizer(),
-                model.contract.vocabulary,
-                &model.eos_token_ids,
-                &delimiters,
-            )?);
+            let grammar = if capabilities.produces(crate::model::Modality::Text) {
+                let delimiters =
+                    crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
+                Some(Arc::new(crate::grammar::GrammarCompiler::new(
+                    frontend.tokenizer(),
+                    model.contract.vocabulary,
+                    &model.eos_token_ids,
+                    &delimiters,
+                )?))
+            } else {
+                None
+            };
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_retaining_drain(
                     manifest,
@@ -666,6 +689,7 @@ impl Server {
             api_key: config.api_key.clone(),
             served_names: config.served_names.clone(),
             videos: video_store,
+            voice_store,
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
@@ -982,6 +1006,17 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         )
         .route("/v1/videos/{id}", get(videos::retrieve).delete(videos::delete))
         .route("/v1/videos/{id}/content", get(videos::content))
+        .route(
+            "/v1/audio/speech",
+            post(audio::create_speech).layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+        )
+        .route(
+            "/v1/audio/voices",
+            MethodRouter::new()
+                .get(audio::list_voices)
+                .post(audio::create_voice),
+        )
+        .route("/v1/audio/voices/{voice_id}", delete(audio::delete_voice))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

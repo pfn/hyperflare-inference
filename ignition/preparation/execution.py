@@ -60,7 +60,7 @@ class GraphSignature:
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "speculative", "mixed", *_DIFFUSION_KINDS):
+                             "decode", "resume", "vision", "audio_encode", "speculative", "mixed", *_DIFFUSION_KINDS):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64

@@ -4901,7 +4901,7 @@ fn http_state_for(
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -4917,6 +4917,7 @@ fn http_state_for(
         api_key,
         served_names: Vec::new(),
         videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -11359,6 +11360,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         positions: (0..n).map(|p| [p as i64; 3]).collect(),
         vision_token_indices: vec![-1; n],
         spans: vec![],
+            ..PromptData::default()
     };
 
     // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
@@ -11564,6 +11566,7 @@ fn vlm_feature_and_span_tokens_survive_grammar_transition_readmission() {
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
+            ..PromptData::default()
         },
     );
     incoming.prompt.grammar = Some(grammar);
@@ -11664,6 +11667,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
+            ..PromptData::default()
         };
         let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
         match kind {
@@ -14656,7 +14660,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -14672,6 +14676,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         api_key: Some("secret-admin-key".into()),
         served_names: Vec::new(),
         videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -14994,7 +14999,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15010,6 +15015,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         api_key: None,
         served_names: Vec::new(),
         videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),

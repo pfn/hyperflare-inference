@@ -1568,6 +1568,8 @@ mod tests {
             image_editing: false,
             preview_images: false,
             image_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),
@@ -2001,6 +2003,7 @@ mod tests {
             api_key: None,
             served_names: vec!["video-alias".into()],
             videos: Some(store),
+            voice_store: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),

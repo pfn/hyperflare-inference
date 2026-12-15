@@ -24,7 +24,8 @@ use crate::{
 };
 pub use admission::{Admission, AdmissionGrammar};
 pub use capabilities::{
-    AudioOutputSpec, CoreCapabilities, ImageOutputVariant, Modality, VideoOutputVariant,
+    AudioOutputSpec, AudioOutputVariant, CoreCapabilities, ImageOutputVariant, Modality,
+    SpeechCapabilities, VideoOutputVariant,
 };
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
@@ -289,11 +290,22 @@ impl ModelConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedAudioInput {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub planar: Vec<f32>,
+    pub samples_per_channel: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
+    pub voice_index: Option<i32>,
+    pub language_index: Option<i32>,
+    pub audio_reference: Option<PreparedAudioInput>,
 }
 
 impl PromptData {

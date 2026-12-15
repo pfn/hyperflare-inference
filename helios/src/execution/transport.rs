@@ -219,6 +219,24 @@ impl CompletionRecord {
         Ok(())
     }
 
+    /// Validate word 7 (`reserved`) as the per-step emitted audio sample count
+    /// for a graph declaring `OutputKind::AudioPcmF32` with buffer capacity `max_samples`.
+    pub fn validate_audio_output_samples(&self, max_samples: usize) -> Result<usize> {
+        let count = usize::try_from(self.reserved).map_err(|_| {
+            Error::execution(
+                ExecutionError::Completion,
+                "negative audio output_samples",
+            )
+        })?;
+        if count > max_samples {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "audio output_samples exceeds declared AUDIO_PCM_F32 capacity",
+            ));
+        }
+        Ok(count)
+    }
+
     pub fn fields(&self) -> Vec<i64> {
         let mut values = vec![
             self.generation,
@@ -2349,7 +2367,7 @@ pub(super) fn decode_records(
         }
         record.validate_vector()?;
         if !(0..=3).contains(&record.status)
-            || record.reserved != 0
+            || record.reserved < 0
             || (record.status != 0
                 && (record.generation <= 0
                     || record.submission_sequence != fence.0 as i64
