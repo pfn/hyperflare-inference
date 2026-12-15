@@ -19,10 +19,11 @@ mod moonvit;
 mod orientation;
 mod conditioned;
 mod nv12;
-mod video;
+pub(crate) mod video;
 mod padded_grid;
 mod record;
 pub use conditioned::{ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput};
+pub(crate) use video::VideoInput;
 pub(crate) mod packing;
 mod patches;
 mod patch_merge;
@@ -282,6 +283,35 @@ pub struct ImagePrompt {
     pub rope_delta: i64,
 }
 
+/// Per-video expansion data for the Qwen layout, in video order.
+#[derive(Clone, Debug)]
+pub struct VideoExpansion {
+    pub geometry: ImageGeometry,
+    /// Semantic identity of the decoded video; the conditioning cache key.
+    pub identity: [u8; 32],
+    /// Encoded `<x.x seconds>` timestamp tokens, one entry per temporal pair.
+    pub timestamps: Vec<Vec<u32>>,
+}
+
+impl VideoExpansion {
+    /// Total prompt tokens the expansion inserts for this video: the per-pair
+    /// timestamp text and, per pair, the vision markers and video tokens.
+    pub(crate) fn inserted_tokens(&self) -> usize {
+        let pairs = self.geometry.grid_thw[0] as usize;
+        let segment_tokens = self.geometry.tokens / pairs;
+        let timestamp_tokens: usize = self.timestamps.iter().map(|ts| ts.len()).sum();
+        timestamp_tokens + pairs * (segment_tokens + 2)
+    }
+}
+
+/// Which request input a prompt expansion consumes: images and videos are
+/// referenced by their index in the request's own lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpansionInput {
+    Image(usize),
+    Video(usize),
+}
+
 #[derive(Default)]
 struct PreparationCounters {
     decoded: std::sync::atomic::AtomicU64,
@@ -471,6 +501,22 @@ impl ImageProcessor {
             }
         };
         Ok(Self { limits, profile, identity_domain, counts: Default::default(), decoded_budget })
+    }
+
+    /// Identity of the decoded sampled-frame sequence consumed by this preparation
+    /// profile: frame count, per-frame dimensions, and all pixel bytes.
+    pub fn semantic_video_identity(&self, frames: &[RgbImage]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"flare-conditioned-video-v1\0");
+        hash.update(self.identity_domain);
+        hash.update((frames.len() as u64).to_le_bytes());
+        for frame in frames {
+            hash.update((frame.width as u64).to_le_bytes());
+            hash.update((frame.height as u64).to_le_bytes());
+            hash.update(frame.pixels());
+        }
+        hash.finalize().into()
     }
 
     /// Identity of the decoded representation consumed by this preparation profile.
@@ -1121,14 +1167,60 @@ impl ImageProcessor {
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
         }
     }
+
+    /// Packs a sampled frame sequence as one video vision input. Only the Qwen
+    /// profile defines video preparation.
+    pub fn process_frames(&self, frames: &[RgbImage]) -> Result<ProcessedImages> {
+        let images = match &self.profile {
+            Profile::Qwen(profile) => profile.process_frames(frames)?,
+            _ => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "video input requires the Qwen image processor",
+                ))))
+            }
+        };
+        self.counts
+            .prepared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(images)
+    }
+
+    /// Geometry of a `pairs`-pair video of frames sized `width` x `height`: the
+    /// resized per-frame grid repeated along the temporal axis, one vision input.
+    pub(crate) fn video_geometry(
+        &self,
+        pairs: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<ImageGeometry> {
+        let frame = self.geometry(width, height)?;
+        let patches = frame
+            .patches
+            .checked_mul(pairs)
+            .ok_or_else(|| {
+                Error::frontend(FrontendError::Input(Failure::new("video patch count overflow")))
+            })?;
+        check_image_patches(self.limits, patches)?;
+        Ok(ImageGeometry {
+            height: frame.height,
+            width: frame.width,
+            grid_thw: [pairs as i64, frame.grid_thw[1], frame.grid_thw[2]],
+            patches,
+            tokens: patches / (MERGE * MERGE),
+        })
+    }
+
     pub fn expand_prompt(
         &self,
         frontend: &Frontend,
         prompt_token_ids: &[u32],
         images: &ProcessedImages,
+        videos: &[VideoExpansion],
     ) -> Result<ImagePrompt> {
         match &self.profile {
-            Profile::Qwen(profile) => profile.expand_prompt(frontend, prompt_token_ids, images),
+            Profile::Qwen(profile) => {
+                profile.expand_prompt(frontend, prompt_token_ids, images, videos)
+            }
             Profile::PatchMerge(profile) => {
                 profile.envelope.expand(frontend, prompt_token_ids, images)
             }
@@ -1376,5 +1468,26 @@ mod tests {
             &[5, 6, 7, 8, 9, 10]
         );
         assert!(processor.decode_png(&bytes[..bytes.len() - 12]).is_err());
+    }
+
+    #[test]
+    fn video_frames_pack_as_one_interpolated_vision_input() {
+        let processor = processor(ImageLimits::default());
+        let frames: Vec<RgbImage> = (0..4)
+            .map(|seed| RgbImage::new(256, 256, vec![seed * 60 + 10; 256 * 256 * 3]).unwrap())
+            .collect();
+        let processed = processor.process_frames(&frames).unwrap();
+        assert_eq!(processed.geometry.len(), 1);
+        let geometry = &processed.geometry[0];
+        assert_eq!(geometry.grid_thw, [2, 16, 16]);
+        assert_eq!(geometry.patches, 512);
+        assert_eq!(geometry.tokens, 128);
+        assert_eq!(processed.cu_seqlens, vec![0, 512]);
+        assert_eq!(processed.position_ids.len(), 512);
+        // The captured vision graphs bind interpolation inputs; video patches
+        // carry them exactly like image patches.
+        assert_eq!(processed.interpolation_indices.len(), 512);
+        assert_eq!(processed.interpolation_weights.len(), 512);
+        assert_eq!(processor.video_geometry(2, 256, 256).unwrap(), *geometry);
     }
 }

@@ -65,6 +65,7 @@ pub(crate) fn prepare_input(
             },
             conditioning: vec![],
             token_expansions: vec![],
+            expansion_inputs: vec![],
             conditioned_inputs: vec![],
         });
     }
@@ -118,6 +119,7 @@ pub(crate) fn prepare_input(
     }
     Ok(PreparedInput {
         token_expansions,
+        expansion_inputs: vec![],
         tokens,
         data: PromptData {
             vision_token_indices: indices,

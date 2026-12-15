@@ -327,6 +327,7 @@ fn prepare_inference_inner(
                 text,
                 token_ids,
                 image_sources: Vec::new(),
+                video_sources: Vec::new(),
                 image_checkpoint_hints: Vec::new(),
                 ordinary: Vec::new(),
             },
@@ -340,7 +341,13 @@ fn prepare_inference_inner(
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
-    let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let (images, image_patches) = describe_images(&rendered.image_sources, processor, input_store)?;
+    let videos = describe_videos(
+        &rendered.video_sources,
+        processor,
+        images.len(),
+        image_patches,
+    )?;
     let output = if raw.is_some() {
         None
     } else {
@@ -457,7 +464,8 @@ fn prepare_inference_inner(
         data,
         conditioning,
         conditioned_inputs,
-    } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
+        ..
+    } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images, videos)?;
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
     for boundary in &mut message_boundaries {
@@ -1120,7 +1128,7 @@ mod tests {
         let limits = crate::server::config::image_limits(&vision, context).unwrap();
         let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, limits).unwrap();
         let url = png_data_url(1075, 1521);
-        let images = describe_images(&[url.clone(), url.clone()], Some(&processor), None).unwrap();
+        let (images, _) = describe_images(&[url.clone(), url.clone()], Some(&processor), None).unwrap();
         assert_eq!(images.len(), 2);
         assert!(images.iter().map(|image| image.description.geometry.tokens).sum::<usize>()
             > vision.features_per_request);
@@ -1159,11 +1167,11 @@ mod tests {
         )
         .unwrap();
         let four = vec![png_data_url(1075, 1521); 4];
-        assert_eq!(describe_images(&four, Some(&processor), None).unwrap().len(), 4);
+        assert_eq!(describe_images(&four, Some(&processor), None).unwrap().0.len(), 4);
 
         // Five pages: the fifth crosses the budget; the total covers all five.
         let five = vec![png_data_url(1075, 1521); 5];
-        let error = describe_images(&five, Some(&processor), None).map(|images| images.len()).unwrap_err();
+        let error = describe_images(&five, Some(&processor), None).map(|(images, _)| images.len()).unwrap_err();
         assert!(matches!(error, Error::Admission(AdmissionError::Image(_))));
         let message = error.to_string();
         assert!(
@@ -1190,11 +1198,11 @@ mod tests {
         let mut costs = vec![small.tokens; 10];
         costs.extend([page.tokens; 5]);
         let total = 10 * small.patches + 5 * page.patches;
-        let forward = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
+        let forward = describe_images(&mixed, Some(&processor), None).map(|(images, _)| images.len()).unwrap_err().to_string();
         let forward_crossing = crossing(&costs);
         mixed.reverse();
         costs.reverse();
-        let reverse = describe_images(&mixed, Some(&processor), None).map(|images| images.len()).unwrap_err().to_string();
+        let reverse = describe_images(&mixed, Some(&processor), None).map(|(images, _)| images.len()).unwrap_err().to_string();
         let reverse_crossing = crossing(&costs);
         assert_ne!(forward_crossing, reverse_crossing);
         for message in [&forward, &reverse] {
@@ -1233,7 +1241,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(encoded)
         );
         let processor = ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap();
-        let images = describe_images(&[url], Some(&processor), None).unwrap();
+        let (images, _) = describe_images(&[url], Some(&processor), None).unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].description.width, images[0].description.height), (20, 12));
         let error = describe_images(&["data:image/gif;base64,AA==".into()], Some(&processor), None)
@@ -1261,7 +1269,7 @@ mod tests {
                 scope.spawn(move || {
                     barrier.wait();
                     describe_images(std::slice::from_ref(source), Some(processor), Some(store))
-                        .unwrap()[0].description.clone()
+                        .unwrap().0[0].description.clone()
                 })
             }).collect::<Vec<_>>();
             let descriptions = handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>();
@@ -1440,7 +1448,7 @@ fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
-) -> Result<Vec<crate::frontend::images::ImageInput>> {
+) -> Result<(Vec<crate::frontend::images::ImageInput>, usize)> {
     use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
     use std::sync::Arc;
 
@@ -1550,7 +1558,118 @@ fn describe_images(
             .check_budget(sources.len(), image_patches, overrun)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
     }
-    Ok(images)
+    Ok((images, image_patches))
+}
+
+/// Describes a request's videos as sampled-frame vision inputs. The whole clip
+/// packs as one vision input, so the per-video patch budget is the single-input
+/// image budget and the request total shares the image patch budget.
+fn describe_videos(
+    sources: &[String],
+    processor: Option<&ImageProcessor>,
+    images: usize,
+    image_patches: usize,
+) -> Result<Vec<crate::frontend::images::video::VideoInput>> {
+    use crate::frontend::images::video::{VideoInput, decode_video};
+
+    let mut videos = Vec::new();
+    let mut video_patches = 0usize;
+    let mut overrun = None;
+    for (index, url) in sources.iter().enumerate() {
+        let processor = processor.ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "prepared model does not support video inputs",
+            )
+        })?;
+        let data = url
+            .strip_prefix("data:video/mp4;base64,")
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Video,
+                    "video input requires a base64 MP4 data URL",
+                )
+            })?;
+        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                "encoded video exceeds the configured byte limit",
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| {
+                Error::Admission(AdmissionError::Video(Failure::caused_by(
+                    format!("invalid video base64: {error}"),
+                    error,
+                )))
+            })?;
+        if bytes.len() > processor.max_encoded_bytes() {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                "encoded video exceeds the configured byte limit",
+            ));
+        }
+        // The container walk runs once here for the frame budget and again inside
+        // decode_video; it is trivial next to decoding.
+        let track = tinymp4::isom::demux_h264_progressive_mp4(&bytes).map_err(|error| {
+            Error::admission(
+                AdmissionError::Video,
+                format!("video container could not be demuxed: {error}"),
+            )
+        })?;
+        let frame = processor
+            .geometry(track.width as usize, track.height as usize)
+            .map_err(|error| error.admission_context(AdmissionError::Video))?;
+        let max_pairs = processor.limits().max_patches_per_image / frame.patches;
+        if max_pairs == 0 {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                "video frame size exceeds the prepared vision capacity",
+            ));
+        }
+        let decoded = decode_video(&bytes, max_pairs * 2)
+            .map_err(|error| error.admission_context(AdmissionError::Video))?;
+        let pairs = decoded.frames.len().div_ceil(2);
+        let geometry = processor
+            .video_geometry(pairs, track.width as usize, track.height as usize)
+            .map_err(|error| error.admission_context(AdmissionError::Video))?;
+        video_patches = video_patches
+            .checked_add(geometry.patches)
+            .ok_or_else(|| Error::admission(AdmissionError::Video, "video patch count overflow"))?;
+        if overrun.is_none() && video_patches > processor.limits().max_total_patches {
+            overrun = Some(crate::frontend::images::ImageOverrun {
+                ordinal: images + index + 1,
+                width: track.width as usize,
+                height: track.height as usize,
+                tokens: geometry.tokens,
+            });
+        }
+        if overrun.is_none() {
+            videos.push(VideoInput {
+                description: crate::frontend::images::ImageDescription {
+                    identity: processor.semantic_video_identity(&decoded.frames),
+                    width: track.width as usize,
+                    height: track.height as usize,
+                    geometry,
+                },
+                frames: std::sync::Arc::new(decoded.frames),
+                pair_timestamps: decoded.pair_timestamps,
+            });
+        }
+    }
+    if !sources.is_empty()
+        && let Some(processor) = processor
+    {
+        processor
+            .check_budget(
+                images + sources.len(),
+                image_patches + video_patches,
+                overrun,
+            )
+            .map_err(|error| error.admission_context(AdmissionError::Video))?;
+    }
+    Ok(videos)
 }
 
 #[cfg(test)]

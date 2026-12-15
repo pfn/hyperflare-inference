@@ -9,98 +9,156 @@ use crate::{
     cache::ConditioningEvent,
     frontend::{
         Frontend, RenderedPrompt,
-        images::{ImageProcessor, ImageDescription},
+        images::{ExpansionInput, ImageDescription, ImageProcessor, VideoExpansion},
     },
     model::PreparedInput,
 };
+
+fn one_token(mut tokens: Vec<u32>) -> Result<u32> {
+    if tokens.len() == 1 {
+        Ok(tokens.pop().expect("length was checked"))
+    } else {
+        Err("placeholder must encode to one token".into())
+    }
+}
+
 pub(crate) fn prepare_input(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
     rendered: &RenderedPrompt,
     images: &[ImageDescription],
+    videos: &[VideoExpansion],
 ) -> Result<PreparedInput> {
-    let placeholders = [
-        frontend.encode("<|image_pad|>", false)?,
-        frontend.encode("<|video_pad|>", false)?,
-    ]
-    .concat();
-    let (tokens, positions, vision_token_indices, conditioning, images) = if images.is_empty() {
-        if rendered
-            .token_ids
-            .iter()
-            .any(|id| placeholders.contains(id))
-        {
-            return Err("image/video placeholders require matching supported image inputs".into());
-        }
-        let positions = (0..rendered.token_ids.len())
-            .map(|position| [position as i64; 3])
-            .collect();
-        let indices = vec![-1; rendered.token_ids.len()];
-        (
-            rendered.token_ids.clone(),
-            positions,
-            indices,
-            Vec::new(),
-            None,
-        )
-    } else {
-        let processor = processor.ok_or("image processing is unavailable")?;
-        let processed = processor.describe_inputs(images)?;
-        let expanded = processor.expand_prompt(frontend, &rendered.token_ids, &processed)?;
-        let positions = (0..expanded.token_ids.len())
-            .map(|position| {
-                [
-                    expanded.position_ids[1][position],
-                    expanded.position_ids[2][position],
-                    expanded.position_ids[3][position],
-                ]
-            })
-            .collect();
-        let mut conditioning = Vec::with_capacity(images.len());
-        let mut image = 0;
-        for (position, kind) in expanded.mm_token_type_ids.iter().enumerate() {
-            if *kind == 1 && (position == 0 || expanded.mm_token_type_ids[position - 1] != 1) {
-                let source = &images[image];
-                conditioning.push(ConditioningEvent {
-                    position: position as u64,
-                    identity: source.identity,
-                });
-                image += 1;
+    let image_pad = one_token(frontend.encode("<|image_pad|>", false)?)?;
+    let video_pad = one_token(frontend.encode("<|video_pad|>", false)?)?;
+    let (tokens, positions, vision_token_indices, conditioning, token_expansions, expansion_inputs) =
+        if images.is_empty() && videos.is_empty() {
+            if rendered
+                .token_ids
+                .iter()
+                .any(|id| *id == image_pad || *id == video_pad)
+            {
+                return Err(
+                    "image/video placeholders require matching supported image inputs".into(),
+                );
             }
-        }
-        if image != images.len() {
-            return Err("expanded image spans do not match input image count".into());
-        }
-        let mut index = 0;
-        let indices = expanded
-            .mm_token_type_ids
-            .iter()
-            .map(|kind| {
-                if *kind == 1 {
-                    let value = index;
-                    index += 1;
-                    value
-                } else {
-                    -1
+            let positions = (0..rendered.token_ids.len())
+                .map(|position| [position as i64; 3])
+                .collect();
+            let indices = vec![-1; rendered.token_ids.len()];
+            (
+                rendered.token_ids.clone(),
+                positions,
+                indices,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let processor = processor.ok_or("image processing is unavailable")?;
+            let processed = if images.is_empty() {
+                crate::frontend::images::ProcessedImages::default()
+            } else {
+                processor.describe_inputs(images)?
+            };
+            let expanded =
+                processor.expand_prompt(frontend, &rendered.token_ids, &processed, videos)?;
+            let positions = (0..expanded.token_ids.len())
+                .map(|position| {
+                    [
+                        expanded.position_ids[1][position],
+                        expanded.position_ids[2][position],
+                        expanded.position_ids[3][position],
+                    ]
+                })
+                .collect();
+            // One conditioning event per input, at the first token of its feature
+            // span. A video contributes one event for the whole clip: every
+            // segment's features derive from the same decoded video.
+            let mut conditioning = Vec::with_capacity(images.len() + videos.len());
+            let mut image = 0;
+            let mut video = 0;
+            let mut video_segments = 0usize;
+            for (position, kind) in expanded.mm_token_type_ids.iter().enumerate() {
+                match *kind {
+                    1 if position == 0 || expanded.mm_token_type_ids[position - 1] != 1 => {
+                        let source = &images[image];
+                        conditioning.push(ConditioningEvent {
+                            position: position as u64,
+                            identity: source.identity,
+                        });
+                        image += 1;
+                    }
+                    2 if position == 0 || expanded.mm_token_type_ids[position - 1] != 2 => {
+                        if video_segments == 0 {
+                            conditioning.push(ConditioningEvent {
+                                position: position as u64,
+                                identity: videos[video].identity,
+                            });
+                        }
+                        video_segments += 1;
+                        if video_segments == videos[video].geometry.grid_thw[0] as usize {
+                            video += 1;
+                            video_segments = 0;
+                        }
+                    }
+                    _ => {}
                 }
-            })
-            .collect();
-        (
-            expanded.token_ids,
-            positions,
-            indices,
-            conditioning,
-            Some(processed),
-        )
-    };
-    let token_expansions = rendered.token_ids.iter().enumerate()
-        .filter(|(_, token)| placeholders.contains(token))
-        .zip(images.iter().flat_map(|images| &images.geometry))
-        .map(|((index, _), geometry)| (index, geometry.tokens - 1))
-        .collect();
+            }
+            if image != images.len() || video != videos.len() {
+                return Err("expanded vision spans do not match input count".into());
+            }
+            let mut index = 0;
+            let indices = expanded
+                .mm_token_type_ids
+                .iter()
+                .map(|kind| {
+                    if *kind == 1 || *kind == 2 {
+                        let value = index;
+                        index += 1;
+                        value
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            let mut token_expansions = Vec::with_capacity(images.len() + videos.len());
+            let mut expansion_inputs = Vec::with_capacity(images.len() + videos.len());
+            let mut image = 0;
+            let mut video = 0;
+            for (position, token) in rendered.token_ids.iter().enumerate() {
+                if *token == image_pad {
+                    let description = images
+                        .get(image)
+                        .ok_or("image placeholders exceed prepared images")?;
+                    token_expansions.push((position, description.geometry.tokens - 1));
+                    expansion_inputs.push(ExpansionInput::Image(image));
+                    image += 1;
+                } else if *token == video_pad {
+                    let video_expansion = videos
+                        .get(video)
+                        .ok_or("video placeholders exceed prepared videos")?;
+                    token_expansions.push((position, video_expansion.inserted_tokens() - 1));
+                    expansion_inputs.push(ExpansionInput::Video(video));
+                    video += 1;
+                }
+            }
+            if image != images.len() || video != videos.len() {
+                return Err("prompt placeholders do not match prepared inputs".into());
+            }
+            (
+                expanded.token_ids,
+                positions,
+                indices,
+                conditioning,
+                token_expansions,
+                expansion_inputs,
+            )
+        };
     Ok(PreparedInput {
         tokens,
         token_expansions,
+        expansion_inputs,
         data: PromptData {
             positions,
             vision_token_indices,

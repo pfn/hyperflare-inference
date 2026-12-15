@@ -9,7 +9,10 @@
 use crate::{
     Result,
     execution::ExecutionManifest,
-    model::contract::{GraphOperation, IterationBounds, OutputKind, PreparedContract, ValueSource},
+    model::contract::{
+        GraphOperation, ImageLayoutKind, ImagePreparationKind, IterationBounds, OutputKind,
+        PreparedContract, ValueSource,
+    },
 };
 
 /// Input or output media modality supported by a prepared core.
@@ -131,6 +134,7 @@ impl CoreCapabilities {
         let mut diffusion_encode_binds_image = false;
         let mut prefill_binds_audio_feature_slot = false;
         let mut preview_images = false;
+        let mut has_text_forward = false;
         let mut image_outputs = Vec::new();
         let mut video_outputs = Vec::new();
         let mut audio_outputs = Vec::new();
@@ -145,6 +149,9 @@ impl CoreCapabilities {
                     | GraphOperation::ScoredPrefill
                     | GraphOperation::Mixed
             );
+            if semantics.kind.is_text_forward() {
+                has_text_forward = true;
+            }
             for input in &semantics.inputs {
                 match input.source {
                     ValueSource::PromptToken | ValueSource::PromptAndPendingToken => {
@@ -346,6 +353,17 @@ impl CoreCapabilities {
         }
         if has_audio_input {
             input_modalities.push(Modality::Audio);
+        }
+        // The Qwen preparation profile defines video input for the chat path; its
+        // settings persist the video token alongside the image token.
+        if has_text_forward
+            && matches!(
+                contract.frontend.image_layout,
+                Some(ImageLayoutKind::Qwen)
+            )
+            && contract.frontend.image_preparation == Some(ImagePreparationKind::Qwen)
+        {
+            input_modalities.push(Modality::Video);
         }
 
         let mut output_modalities = Vec::new();

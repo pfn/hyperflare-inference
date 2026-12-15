@@ -344,6 +344,9 @@ pub struct PreparedInput {
     pub tokens: Vec<u32>,
     /// Original placeholder token index and the additional tokens in its prepared expansion.
     pub token_expansions: Vec<(usize, usize)>,
+    /// Which request input each expansion consumes, in placeholder order. Empty when
+    /// every expansion is an image (the image list is the input list).
+    pub expansion_inputs: Vec<crate::frontend::images::ExpansionInput>,
     pub data: PromptData,
     pub conditioning: Vec<crate::cache::ConditioningEvent>,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,

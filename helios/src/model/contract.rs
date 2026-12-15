@@ -3374,7 +3374,12 @@ mod tests {
         assert_eq!(defaults.get("guidance_scale"), Some(&4.0));
 
         let caps = CoreCapabilities::from_contract(&config.contract, &manifest).unwrap();
-        assert_eq!(caps.input_modalities, vec![Modality::Text, Modality::Image]);
+        // The Qwen preparation profile serves the chat vision path, which now
+        // declares video input alongside images.
+        assert_eq!(
+            caps.input_modalities,
+            vec![Modality::Text, Modality::Image, Modality::Video]
+        );
         assert_eq!(caps.output_modalities, vec![Modality::Text, Modality::Image]);
         assert_eq!(
             caps.iteration_bounds,

@@ -679,7 +679,7 @@ mod tests {
             text: "Look <|image|> now".into(),
             token_ids: frontend.encode("Look <|image|> now", false).unwrap(),
             message_boundaries: vec![],
-            image_sources: vec![],
+            image_sources: vec![], video_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
         };
