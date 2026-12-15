@@ -81,6 +81,8 @@ pub enum AdmissionError {
     #[error(transparent)]
     Image(Failure),
     #[error(transparent)]
+    Video(Failure),
+    #[error(transparent)]
     Unavailable(Failure),
     #[error(transparent)]
     Conflict(Failure),

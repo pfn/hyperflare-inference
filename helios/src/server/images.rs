@@ -1737,6 +1737,7 @@ pub(super) async fn edit(
                 Some(&processor),
                 &rendered_cond,
                 shared_inputs,
+                Vec::new(),
             )
             .map_err(|error| error.admission_context(AdmissionError::Invalid))
         };
@@ -4527,12 +4528,15 @@ mod tests {
         assert_eq!(
             card["architecture"],
             json!({
-                "modality": "text+image->text+image",
-                "input_modalities": ["text", "image"],
+                "modality": "text+image+video->text+image",
+                "input_modalities": ["text", "image", "video"],
                 "output_modalities": ["text", "image"],
             })
         );
-        assert_eq!(card["flare"]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(
+            card["flare"]["input_modalities"],
+            json!(["text", "image", "video"])
+        );
         assert_eq!(card["flare"]["output_modalities"], json!(["text", "image"]));
         assert!(card["flare"].get("negative_prompt").is_none());
         assert_eq!(card["flare"]["image_editing"], json!(false));

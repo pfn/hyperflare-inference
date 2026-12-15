@@ -84,6 +84,7 @@ pub(crate) fn prepare_input(
     Ok(PreparedInput {
         tokens,
         token_expansions,
+        expansion_inputs: vec![],
         data,
         conditioning,
         conditioned_inputs: vec![],

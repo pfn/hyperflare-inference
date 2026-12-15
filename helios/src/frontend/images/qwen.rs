@@ -41,6 +41,20 @@ impl QwenProcessor {
 
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
         let mut result = self.patches.process(images)?;
+        self.interpolate(&mut result);
+        Ok(result)
+    }
+
+    /// Packs a sampled frame sequence as one video vision input, with the same
+    /// learned-position interpolation the image path applies.
+    pub fn process_frames(&self, frames: &[RgbImage]) -> Result<ProcessedImages> {
+        let mut result = self.patches.process_frames(frames)?;
+        self.interpolate(&mut result);
+        Ok(result)
+    }
+
+    /// Maps every patch position onto the learned `position_side` grid.
+    fn interpolate(&self, result: &mut ProcessedImages) {
         let side = self.position_side;
         let mut start = 0;
         result
@@ -70,54 +84,140 @@ impl QwenProcessor {
             }
             start += geometry.patches;
         }
-        Ok(result)
     }
 
-    /// Expands the image placeholders in already rendered chat tokens, in image order.
-    /// Inputs contain no padding; the scheduler adds padding outside logical lengths.
+    /// Expands the image and video placeholders in already rendered chat tokens,
+    /// in input order. Inputs contain no padding; the scheduler adds padding
+    /// outside logical lengths.
+    ///
+    /// Each video expands into the reference per-pair form
+    /// `<{seconds}><|vision_start|><|video_pad|>×S<|vision_end|>`: the compat
+    /// template renders one `<|vision_start|><|video_pad|><|vision_end|>` per
+    /// video part, and the expansion replaces that triple, so every temporal
+    /// pair gets its own timestamp text and vision markers.
     pub fn expand_prompt(
         &self,
         frontend: &Frontend,
         prompt_token_ids: &[u32],
         images: &ProcessedImages,
+        videos: &[super::VideoExpansion],
     ) -> Result<ImagePrompt> {
         if frontend.encode(IMAGE_TOKEN, false)? != [self.image_token_id] {
             return Err(Error::frontend(FrontendError::Input(Failure::new(
                 "image token ID does not match tokenizer",
             ))));
         }
-        let placeholder_count = prompt_token_ids
+        let image_placeholders = prompt_token_ids
             .iter()
             .filter(|id| **id == self.image_token_id)
             .count();
-        if placeholder_count != images.geometry.len() {
+        if image_placeholders != images.geometry.len() {
             return Err(Error::frontend(FrontendError::Input(Failure::new(
                 "image placeholder count does not match prepared images",
             ))));
         }
-        if prompt_token_ids.contains(&self.video_token_id) {
+        let video_placeholders = prompt_token_ids
+            .iter()
+            .filter(|id| **id == self.video_token_id)
+            .count();
+        if video_placeholders != videos.len() {
             return Err(Error::frontend(FrontendError::Input(Failure::new(
-                "video inputs are not supported by the image processor",
+                "video placeholder count does not match prepared videos",
             ))));
         }
+        let vision_markers = (video_placeholders > 0)
+            .then(|| -> Result<(u32, u32)> {
+                let start = match frontend.encode("<|vision_start|>", false)?.as_slice() {
+                    [id] => *id,
+                    _ => {
+                        return Err(Error::frontend(FrontendError::Input(Failure::new(
+                            "vision start must encode to one token",
+                        ))))
+                    }
+                };
+                let end = match frontend.encode("<|vision_end|>", false)?.as_slice() {
+                    [id] => *id,
+                    _ => {
+                        return Err(Error::frontend(FrontendError::Input(Failure::new(
+                            "vision end must encode to one token",
+                        ))))
+                    }
+                };
+                Ok((start, end))
+            })
+            .transpose()?;
+        // Vision runs in prompt order: (expected modality, post-merge height, width).
+        let mut runs: Vec<(i32, i64, i64)> = Vec::new();
         let mut token_ids = Vec::new();
-        let mut geometry = images.geometry.iter();
-        for &id in prompt_token_ids {
+        let mut mm_token_type_ids: Vec<i32> = Vec::new();
+        let mut image_geometries = images.geometry.iter();
+        let mut video_expansions = videos.iter();
+        let mut index = 0;
+        while index < prompt_token_ids.len() {
+            let id = prompt_token_ids[index];
             if id == self.image_token_id {
-                let tokens = geometry.next().expect("placeholder count was checked").tokens;
-                token_ids.extend(std::iter::repeat_n(self.image_token_id, tokens));
+                let geometry = image_geometries.next().expect("placeholder count was checked");
+                token_ids.extend(std::iter::repeat_n(self.image_token_id, geometry.tokens));
+                mm_token_type_ids.extend(std::iter::repeat_n(1, geometry.tokens));
+                runs.push((
+                    1,
+                    geometry.grid_thw[1] / MERGE as i64,
+                    geometry.grid_thw[2] / MERGE as i64,
+                ));
+                index += 1;
+            } else if id == self.video_token_id {
+                let video = video_expansions.next().expect("placeholder count was checked");
+                let (vision_start, vision_end) =
+                    vision_markers.expect("video placeholders were checked");
+                let pairs = video.geometry.grid_thw[0] as usize;
+                if video.timestamps.len() != pairs {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "video timestamp count does not match its temporal pairs",
+                    ))));
+                }
+                let height = video.geometry.grid_thw[1] / MERGE as i64;
+                let width = video.geometry.grid_thw[2] / MERGE as i64;
+                let segment_tokens = (height * width) as usize;
+                if video.geometry.tokens != pairs * segment_tokens {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "video token count does not match its temporal pairs",
+                    ))));
+                }
+                if index == 0
+                    || prompt_token_ids[index - 1] != vision_start
+                    || prompt_token_ids.get(index + 1) != Some(&vision_end)
+                    || token_ids.last() != Some(&vision_start)
+                {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "video placeholder requires an enclosing vision start and end",
+                    ))));
+                }
+                // The template's single vision markers enclose the whole video;
+                // every temporal pair gets its own.
+                token_ids.pop();
+                mm_token_type_ids.pop();
+                for timestamp in &video.timestamps {
+                    token_ids.extend_from_slice(timestamp);
+                    mm_token_type_ids.extend(std::iter::repeat_n(0, timestamp.len()));
+                    token_ids.push(vision_start);
+                    mm_token_type_ids.push(0);
+                    token_ids.extend(std::iter::repeat_n(self.video_token_id, segment_tokens));
+                    mm_token_type_ids.extend(std::iter::repeat_n(2, segment_tokens));
+                    token_ids.push(vision_end);
+                    mm_token_type_ids.push(0);
+                    runs.push((2, height, width));
+                }
+                index += 2;
             } else {
                 token_ids.push(id);
+                mm_token_type_ids.push(0);
+                index += 1;
             }
         }
-        let mm_token_type_ids: Vec<i32> = token_ids
-            .iter()
-            .map(|id| i32::from(*id == self.image_token_id))
-            .collect();
         let mut positions: [Vec<i64>; 4] =
             std::array::from_fn(|_| Vec::with_capacity(token_ids.len()));
-        positions[0].extend((0..token_ids.len()).map(|index| index as i64));
-        let (mut offset, mut current, mut image_index) = (0, 0i64, 0);
+        positions[0].extend((0..token_ids.len()).map(|position| position as i64));
+        let (mut offset, mut current, mut run) = (0, 0i64, 0);
         while offset < token_ids.len() {
             let modality = mm_token_type_ids[offset];
             let end = offset
@@ -131,20 +231,12 @@ impl QwenProcessor {
                 }
                 current += (end - offset) as i64;
             } else {
-                let geometry = images.geometry.get(image_index).ok_or_else(|| {
-                    Error::frontend(FrontendError::Input(Failure::new(
-                        "unexpected image token group",
-                    )))
-                })?;
-                if end - offset != geometry.tokens {
+                let (expected, height, width) = runs[run];
+                if expected != modality || end - offset != (height * width) as usize {
                     return Err(Error::frontend(FrontendError::Input(Failure::new(
-                        "image token group does not match image grid",
+                        "expanded vision span does not match its grid",
                     ))));
                 }
-                let (height, width) = (
-                    geometry.grid_thw[1] / MERGE as i64,
-                    geometry.grid_thw[2] / MERGE as i64,
-                );
                 for y in 0..height {
                     for x in 0..width {
                         positions[1].push(current);
@@ -153,13 +245,13 @@ impl QwenProcessor {
                     }
                 }
                 current += height.max(width);
-                image_index += 1;
+                run += 1;
             }
             offset = end;
         }
-        if image_index != images.geometry.len() {
+        if run != runs.len() {
             return Err(Error::frontend(FrontendError::Input(Failure::new(
-                "prepared image was not consumed by prompt",
+                "prepared vision input was not consumed by prompt",
             ))));
         }
         Ok(ImagePrompt {

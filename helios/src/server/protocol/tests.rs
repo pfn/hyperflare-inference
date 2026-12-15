@@ -4773,6 +4773,45 @@ fn a_truncated_call_does_not_satisfy_a_required_tool_choice() {
             );
         }
     }
+
+    #[test]
+    fn video_content_parts_decode_to_video_parts() {
+        let video_url = "data:video/mp4;base64,AAAA";
+        for (protocol, content, expected) in [
+            (
+                Protocol::Chat,
+                json!([
+                    {"type": "text", "text": "watch"},
+                    {"type": "video_url", "video_url": {"url": video_url}},
+                ]),
+                vec![Part::Text("watch".into()), Part::Video(video_url.into())],
+            ),
+            (
+                Protocol::Chat,
+                json!([{"type": "video", "video_url": video_url}]),
+                vec![Part::Video(video_url.into())],
+            ),
+            (
+                Protocol::Responses,
+                json!([
+                    {"type": "input_text", "text": "watch"},
+                    {"type": "input_video", "video_url": video_url},
+                ]),
+                vec![Part::Text("watch".into()), Part::Video(video_url.into())],
+            ),
+        ] {
+            let body = match protocol {
+                Protocol::Chat => json!({"messages": [{"role": "user", "content": content}]}),
+                Protocol::Responses => json!({"input": [{"role": "user", "content": content}]}),
+                _ => unreachable!(),
+            };
+            let decoded = decode(protocol, body, false).unwrap();
+            let Input::Conversation(messages) = &decoded.request.input else {
+                panic!()
+            };
+            assert_eq!(messages[0].parts, expected, "{protocol:?}");
+        }
+    }
 }
 
 #[test]

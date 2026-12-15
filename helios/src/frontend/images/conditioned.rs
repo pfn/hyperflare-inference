@@ -93,6 +93,8 @@ pub enum ImageSource {
         bytes: Arc<[u8]>,
         decoded: Arc<std::sync::Mutex<Option<RetainedDecoded>>>,
     },
+    /// Sampled video frames; the whole clip packs as one vision input.
+    VideoFrames(Arc<Vec<RgbImage>>),
 }
 
 impl ImageSource {
@@ -161,6 +163,11 @@ impl PreparedImageInput {
         &self,
         store: Option<&flare_selene::input::InputStore>,
     ) -> Result<ProcessedImages> {
+        if matches!(self.source, ImageSource::VideoFrames(_)) {
+            // Sampled video frames are already resident and their packed payload
+            // is large; host-cache identity for videos is a follow-up.
+            return self.materialize();
+        }
         if let Some(record) = store.and_then(|s| s.get_blocking(self.identity, true)) {
             if let Some(bytes) = &record.payload {
                 if let Ok(images) = ProcessedImages::decode(bytes) {
@@ -232,6 +239,16 @@ impl PreparedImageInput {
 
     pub fn materialize(&self) -> Result<ProcessedImages> {
         let image = match &self.source {
+            ImageSource::VideoFrames(frames) => {
+                if self.processor.semantic_video_identity(frames) != self.identity {
+                    return Err("video source differs from its prompt description".into());
+                }
+                let result = self.processor.process_frames(frames)?;
+                if !self.valid_processed(&result) {
+                    return Err("video preprocessing differs from its prompt geometry".into());
+                }
+                return Ok(result);
+            }
             ImageSource::Decoded(image) => RetainedDecoded {
                 image: image.clone(),
                 _lease: None,

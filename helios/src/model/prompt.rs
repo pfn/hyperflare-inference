@@ -31,7 +31,7 @@ pub fn prepare_input(
             source: crate::frontend::images::ImageSource::Decoded(std::sync::Arc::new(image)),
         })).collect::<Result<Vec<_>>>()?
     };
-    prepare_image_inputs(config, frontend, processor, rendered, images)
+    prepare_image_inputs(config, frontend, processor, rendered, images, Vec::new())
 }
 
 pub fn prepare_image_inputs(
@@ -40,6 +40,7 @@ pub fn prepare_image_inputs(
     processor: Option<&ImageProcessor>,
     rendered: &RenderedPrompt,
     inputs: Vec<crate::frontend::images::ImageInput>,
+    videos: Vec<crate::frontend::images::VideoInput>,
 ) -> Result<PreparedInput> {
     let images = inputs.iter().map(|i| i.description.clone()).collect::<Vec<_>>();
     if rendered
@@ -49,6 +50,25 @@ pub fn prepare_image_inputs(
     {
         return Err("prompt contains an input token outside the prepared frontend contract".into());
     }
+    if !videos.is_empty()
+        && !matches!(config.contract.frontend.image_layout, Some(ImageLayoutKind::Qwen))
+    {
+        return Err("prepared input contract does not support video inputs".into());
+    }
+    let video_expansions = videos
+        .iter()
+        .map(|video| {
+            Ok(crate::frontend::images::VideoExpansion {
+                geometry: video.description.geometry,
+                identity: video.description.identity,
+                timestamps: video
+                    .pair_timestamps
+                    .iter()
+                    .map(|timestamp| frontend.encode(timestamp, false))
+                    .collect::<Result<Vec<_>>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut prepared = match config.contract.frontend.image_layout {
         Some(ImageLayoutKind::Bracketed) => crate::frontend::images::layouts::bracketed::prepare_input(
             frontend,
@@ -66,7 +86,7 @@ pub fn prepare_image_inputs(
             processor, rendered, &images,
         )?,
         Some(ImageLayoutKind::Qwen) => crate::frontend::images::layouts::qwen::prepare_input(
-            frontend, processor, rendered, &images,
+            frontend, processor, rendered, &images, &video_expansions,
         )?,
         Some(ImageLayoutKind::Moonvit) => crate::frontend::images::layouts::moonvit::prepare_input(
             frontend, processor, rendered, &images,
@@ -99,12 +119,13 @@ pub fn prepare_image_inputs(
             )?
         }
         None => {
-            if !images.is_empty() {
+            if !images.is_empty() || !videos.is_empty() {
                 return Err("prepared input contract has no image layout".into());
             }
             PreparedInput {
                 tokens: rendered.token_ids.clone(),
                 token_expansions: vec![],
+                expansion_inputs: vec![],
                 data: PromptData {
                     positions: if config.contract.frontend.position_dimensions == 3 {
                         (0..rendered.token_ids.len())
@@ -120,20 +141,57 @@ pub fn prepare_image_inputs(
             }
         }
     };
-    if prepared.token_expansions.len() != inputs.len() {
+    if prepared.token_expansions.len() != inputs.len() + videos.len() {
         return Err("image expansions do not match input descriptions".into());
     }
-    if !images.is_empty() {
+    if !images.is_empty() || !videos.is_empty() {
         let processor = std::sync::Arc::new(processor.ok_or("image processing is unavailable")?.clone());
-        let geometry = images.iter().map(|i| i.geometry).collect::<Vec<_>>();
+        // Combined inputs with their geometry; videos convert to conditioned inputs
+        // with the same source machinery, their frames packed by process_frames.
+        let combined: Vec<(crate::frontend::images::ImageInput, crate::frontend::images::ImageGeometry)> =
+            inputs
+                .into_iter()
+                .map(|input| {
+                    let geometry = input.description.geometry;
+                    (input, geometry)
+                })
+                .chain(videos.into_iter().map(|video| {
+                    let geometry = video.description.geometry;
+                    (
+                        crate::frontend::images::ImageInput {
+                            description: video.description,
+                            source: crate::frontend::images::ImageSource::VideoFrames(video.frames),
+                        },
+                        geometry,
+                    )
+                }))
+                .collect();
+        // Conditioned inputs follow prompt placeholder order; the layout maps each
+        // expansion to its input. Without the mapping every expansion is an image.
+        let order: Vec<usize> = if prepared.expansion_inputs.is_empty() {
+            (0..images.len()).collect()
+        } else {
+            prepared
+                .expansion_inputs
+                .iter()
+                .map(|input| match input {
+                    crate::frontend::images::ExpansionInput::Image(index) => *index,
+                    crate::frontend::images::ExpansionInput::Video(index) => images.len() + index,
+                })
+                .collect()
+        };
         let mut feature_offset = 0;
         let mut expansion_offset = 0;
-        for ((input, geometry), (original, additional)) in inputs.into_iter().zip(&geometry)
-            .zip(&prepared.token_expansions) {
+        for ((original, additional), input_index) in
+            prepared.token_expansions.iter().zip(&order)
+        {
+            let (input, geometry) = &combined[*input_index];
             let start = original + expansion_offset;
             prepared.conditioned_inputs.push(crate::frontend::images::PreparedImageInput::new(
-                input, start..start + additional + 1,
-                feature_offset..feature_offset + geometry.tokens, processor.clone(),
+                input.clone(),
+                start..start + additional + 1,
+                feature_offset..feature_offset + geometry.tokens,
+                processor.clone(),
             ));
             feature_offset += geometry.tokens;
             expansion_offset += additional;
@@ -486,7 +544,7 @@ mod tests {
             let processor = ImageProcessor::load(settings, limits).unwrap();
             let text = format!("a{placeholder}b{placeholder}c{placeholder}d");
             let rendered = RenderedPrompt { message_boundaries: Vec::new(), token_ids: frontend.encode(&text, false).unwrap(),
-                text, image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![] };
+                text, image_sources: vec![], video_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![] };
             let images = (0..3).map(|i| RgbImage::new(64, 64, vec![i; 64 * 64 * 3]).unwrap()).collect();
             let prepared = prepare_input(&config, &frontend, Some(&processor), &rendered, images).unwrap();
             assert_eq!(prepared.conditioned_inputs.len(), 3, "{layout:?}");
@@ -588,7 +646,7 @@ mod tests {
             let mut token_ids = frontend.encode(&prefix, false).unwrap();
             token_ids.extend(literal.bytes().map(u32::from));
             let rendered = RenderedPrompt { message_boundaries: Vec::new(),
-                image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                image_sources: vec![], video_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                 text: prefix + literal,
                 token_ids,
             };
@@ -726,7 +784,7 @@ mod tests {
         .frontend;
         let rendered = RenderedPrompt {
             message_boundaries: Vec::new(),
-            image_sources: vec![],
+            image_sources: vec![], video_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
             text: format!("{}<think>\n", config.contract.frontend.assistant_marker),
@@ -833,7 +891,7 @@ mod tests {
                 .find(|case| case["name"] == name)
                 .unwrap();
             let rendered = RenderedPrompt { message_boundaries: Vec::new(),
-                image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                image_sources: vec![], video_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                 text: case["rendered"].as_str().unwrap().into(),
                 token_ids: vec![],
             };
@@ -869,7 +927,7 @@ mod tests {
                 ),
             ] {
                 let rendered = RenderedPrompt { message_boundaries: Vec::new(),
-                    image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                    image_sources: vec![], video_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                     text: format!("<|im_start|>{role}\nliteral <think><|im_end|>\n{suffix}"),
                     token_ids: vec![],
                 };
@@ -893,7 +951,7 @@ mod tests {
         }
         let messages = vec![json!({"role":"user","content":"<think>"})];
         let rendered = RenderedPrompt { message_boundaries: Vec::new(),
-            image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+            image_sources: vec![], video_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
             text: "<|im_start|>user\n<think>".into(),
             token_ids: vec![],
         };
@@ -944,7 +1002,7 @@ mod tests {
                 ("</think>".into(), OutputStart::Content),
             ] {
                 let rendered = RenderedPrompt { message_boundaries: Vec::new(),
-                    image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                    image_sources: vec![], video_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
                     text: format!("<｜User｜>Hello<｜Assistant｜>{suffix}"),
                     token_ids: vec![],
                 };
@@ -1004,7 +1062,7 @@ mod tests {
         ] {
             let rendered = RenderedPrompt {
                 message_boundaries: Vec::new(),
-                image_sources: vec![],
+                image_sources: vec![], video_sources: vec![],
                 image_checkpoint_hints: vec![],
                 ordinary: vec![],
                 text: text.clone(),
@@ -1067,7 +1125,7 @@ mod tests {
             for (ordinary, expected) in [(vec![], templated), (vec![at..at + spelled.len()], requested)] {
                 let rendered = RenderedPrompt {
                     message_boundaries: Vec::new(),
-                    image_sources: vec![],
+                    image_sources: vec![], video_sources: vec![],
                     image_checkpoint_hints: vec![],
                     ordinary,
                     text: text.into(),
@@ -1114,7 +1172,7 @@ mod tests {
             config.contract.frontend = syntax.clone();
             let rendered = RenderedPrompt {
                 message_boundaries: Vec::new(),
-                image_sources: vec![],
+                image_sources: vec![], video_sources: vec![],
                 image_checkpoint_hints: vec![],
                 ordinary,
                 text: text.into(),
@@ -1194,7 +1252,7 @@ mod tests {
             token_ids: frontend.encode(&text, false).unwrap(),
             message_boundaries: vec![],
             text,
-            image_sources: vec![],
+            image_sources: vec![], video_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
         };
@@ -1340,5 +1398,251 @@ mod tests {
         for (event, input) in prepared.conditioning.iter().zip(&prepared.conditioned_inputs) {
             assert_eq!(event.position, (input.token_span.start + 1) as u64);
         }
+    }
+
+    #[test]
+    fn qwen_video_expands_into_per_pair_timestamp_segments() {
+        use crate::frontend::images::video::VideoInput;
+        use crate::frontend::images::{ImageLimits, ImageSettings, QwenImageSettings};
+        use std::sync::Arc;
+
+        let frontend = image_frontend();
+        let token = |text: &str| frontend.encode(text, false).unwrap()[0];
+        let settings = ImageSettings::Qwen(QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 65536,
+            position_side: 48,
+            image_token_id: token("<|image_pad|>"),
+            video_token_id: token("<|video_pad|>"),
+        });
+        // 64x64 frames sit at the 4096-pixel floor: one 4x4 patch grid per frame,
+        // so each temporal pair renders S = 2x2 = 4 video tokens.
+        let frames: Vec<RgbImage> = (0..4)
+            .map(|seed| RgbImage::new(64, 64, vec![seed * 60 + 10; 64 * 64 * 3]).unwrap())
+            .collect();
+        let processor = ImageProcessor::load(
+            settings,
+            ImageLimits {
+                max_patches_per_image: 32,
+                max_total_patches: 8192 * 4,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let geometry = processor.video_geometry(2, 64, 64).unwrap();
+        assert_eq!(geometry.grid_thw, [2, 4, 4]);
+        assert_eq!(geometry.tokens, 8);
+        let identity = processor.semantic_video_identity(&frames);
+        let mut config = super::super::tests::config();
+        config.limits.max_sequence_tokens = 8192;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1005;
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: geometry.tokens,
+            max_images: 1,
+            patches_per_feature: 4,
+            patch_capacities: vec![geometry.patches],
+            patch_features: 0,
+        };
+        let syntax = &mut config.contract.frontend;
+        syntax.image_layout = Some(ImageLayoutKind::Qwen);
+        syntax.position_dimensions = 3;
+        syntax.rejected_tokens.clear();
+        let text = "a<|vision_start|><|video_pad|><|vision_end|>b";
+        let rendered = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: frontend.encode(text, false).unwrap(),
+            text: text.into(),
+            image_sources: vec![],
+            video_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let timestamps = ["<0.2 seconds>", "<0.6 seconds>"];
+        let videos = vec![VideoInput {
+            description: crate::frontend::images::ImageDescription {
+                identity,
+                width: 64,
+                height: 64,
+                geometry,
+            },
+            frames: Arc::new(frames),
+            pair_timestamps: timestamps.iter().map(|t| t.to_string()).collect(),
+        }];
+        let prepared =
+            prepare_image_inputs(&config, &frontend, Some(&processor), &rendered, vec![], videos)
+                .unwrap();
+        assert_eq!(prepared.conditioned_inputs.len(), 1);
+        assert_eq!(prepared.conditioned_inputs[0].geometry, geometry);
+        assert_eq!(prepared.conditioned_inputs[0].feature_range, 0..8);
+
+        // The expansion replaces the template's single vision-marker triple with
+        // the reference per-pair form: timestamp text, vision start, merged video
+        // tokens, vision end.
+        let (vs, ve, vp) = (
+            token("<|vision_start|>"),
+            token("<|vision_end|>"),
+            token("<|video_pad|>"),
+        );
+        let encoded: Vec<Vec<u32>> = timestamps
+            .iter()
+            .map(|t| frontend.encode(t, false).unwrap())
+            .collect();
+        let mut expected = vec![token("a")];
+        for ts in &encoded {
+            expected.extend_from_slice(ts);
+            expected.push(vs);
+            expected.extend(std::iter::repeat_n(vp, 4));
+            expected.push(ve);
+        }
+        expected.push(token("b"));
+        assert_eq!(prepared.tokens, expected);
+
+        // Image-identical MRoPE: the temporal row is constant per segment while
+        // the height and width rows advance over the merged 2x2 grid. Segment 0's
+        // stream index and temporal value coincide; afterwards the merged-grid
+        // advance and the inter-segment text separate them.
+        let k = encoded[0].len() as i64;
+        let base0 = 1 + k + 1;
+        let base1_index = base0 + 4 + 1 + k + 1;
+        let base1_value = base0 + 2 + 1 + k + 1;
+        for (index_base, value_base, offset) in [(base0, base0, 0), (base1_index, base1_value, 1)] {
+            for p in 0..4u32 {
+                let index = index_base as usize + p as usize;
+                assert_eq!(prepared.data.positions[index][0], value_base, "segment {offset} pad {p}");
+                assert_eq!(
+                    prepared.data.positions[index][1],
+                    value_base + (p / 2) as i64,
+                    "segment {offset} pad {p}"
+                );
+                assert_eq!(
+                    prepared.data.positions[index][2],
+                    value_base + (p % 2) as i64,
+                    "segment {offset} pad {p}"
+                );
+            }
+        }
+        // Text around the video and the timestamp text advance linearly.
+        assert_eq!(prepared.data.positions[0][0], 0);
+        assert_eq!(prepared.data.positions[1][0], 1);
+        let last = prepared.data.positions.len() - 1;
+        assert_eq!(prepared.data.positions[last][0], base1_value + 3);
+        // Every video token owns one feature index, in stream order.
+        let video_positions: Vec<usize> = prepared
+            .data
+            .vision_token_indices
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| **index >= 0)
+            .map(|(position, _)| position)
+            .collect();
+        assert_eq!(video_positions.len(), 8);
+        for (feature, position) in video_positions.iter().enumerate() {
+            assert_eq!(prepared.data.vision_token_indices[*position], feature as i32);
+        }
+        // One conditioning event for the whole clip, at its first video token.
+        assert_eq!(prepared.conditioning.len(), 1);
+        assert_eq!(prepared.conditioning[0].identity, identity);
+        assert_eq!(prepared.conditioning[0].position, base0 as u64);
+    }
+
+    #[test]
+    fn qwen_mixed_image_and_video_inputs_follow_prompt_order() {
+        use crate::frontend::images::video::VideoInput;
+        use crate::frontend::images::{ImageInput, ImageLimits, ImageSettings, ImageSource, QwenImageSettings};
+        use std::sync::Arc;
+
+        let frontend = image_frontend();
+        let token = |text: &str| frontend.encode(text, false).unwrap()[0];
+        let settings = ImageSettings::Qwen(QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 65536,
+            position_side: 48,
+            image_token_id: token("<|image_pad|>"),
+            video_token_id: token("<|video_pad|>"),
+        });
+        let frames: Vec<RgbImage> = (0..4)
+            .map(|seed| RgbImage::new(64, 64, vec![seed * 60 + 10; 64 * 64 * 3]).unwrap())
+            .collect();
+        let processor = ImageProcessor::load(
+            settings,
+            ImageLimits {
+                max_patches_per_image: 32,
+                max_total_patches: 8192 * 4,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let geometry = processor.video_geometry(2, 64, 64).unwrap();
+        let mut config = super::super::tests::config();
+        config.limits.max_sequence_tokens = 8192;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1005;
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 12,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![geometry.patches],
+            patch_features: 0,
+        };
+        let syntax = &mut config.contract.frontend;
+        syntax.image_layout = Some(ImageLayoutKind::Qwen);
+        syntax.position_dimensions = 3;
+        syntax.rejected_tokens.clear();
+        let text = "a<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|video_pad|><|vision_end|>b";
+        let rendered = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: frontend.encode(text, false).unwrap(),
+            text: text.into(),
+            image_sources: vec![],
+            video_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let image = RgbImage::new(64, 64, vec![7; 64 * 64 * 3]).unwrap();
+        let images = vec![ImageInput {
+            description: processor.describe_image(&image).unwrap(),
+            source: ImageSource::Decoded(Arc::new(image)),
+        }];
+        let videos = vec![VideoInput {
+            description: crate::frontend::images::ImageDescription {
+                identity: processor.semantic_video_identity(&frames),
+                width: 64,
+                height: 64,
+                geometry,
+            },
+            frames: Arc::new(frames),
+            pair_timestamps: vec!["<0.2 seconds>".into(), "<0.6 seconds>".into()],
+        }];
+        let prepared = prepare_image_inputs(
+            &config, &frontend, Some(&processor), &rendered, images, videos,
+        )
+        .unwrap();
+        // The image precedes the video in the prompt, so its feature range comes first.
+        assert_eq!(prepared.conditioned_inputs.len(), 2);
+        assert_eq!(prepared.conditioned_inputs[0].geometry.grid_thw, [1, 4, 4]);
+        assert_eq!(prepared.conditioned_inputs[1].geometry.grid_thw, [2, 4, 4]);
+        assert_eq!(prepared.conditioned_inputs[0].feature_range, 0..4);
+        assert_eq!(prepared.conditioned_inputs[1].feature_range, 4..12);
+        assert!(
+            prepared.conditioned_inputs[0].token_span.end
+                <= prepared.conditioned_inputs[1].token_span.start
+        );
+        assert_eq!(
+            prepared
+                .data
+                .vision_token_indices
+                .iter()
+                .filter(|index| **index >= 0)
+                .count(),
+            12
+        );
+        assert_eq!(prepared.conditioning.len(), 2);
     }
 }

@@ -5,13 +5,11 @@
 
 //! H.264 MP4 decoding and frame sampling for video input.
 //!
-//! The entry point is wired into request admission; until that lands the
-//! module is only exercised by its own live test.
-
-#![allow(dead_code)] // admission wiring follows; removal criterion: decode_video is called from request.rs.
+//! `decode_video` is called from request admission; the packed frames feed the
+//! Qwen video processor through `ImageProcessor::process_frames`.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use super::nv12::nv12_to_rgb;
 use super::*;
 use tinymp4::nvdec::{DecoderSession, NvdecLibrary};
@@ -26,6 +24,14 @@ pub(crate) struct DecodedVideo {
     pub frames: Vec<RgbImage>,
     /// One `<seconds>` timestamp string per temporal pair, rendered with one
     /// decimal place from the sampled frame indices and the source rate.
+    pub pair_timestamps: Vec<String>,
+}
+
+/// One admitted video input: its description, sampled frames, and the
+/// per-pair timestamp text the Qwen layout renders into the prompt.
+pub(crate) struct VideoInput {
+    pub description: ImageDescription,
+    pub frames: Arc<Vec<RgbImage>>,
     pub pair_timestamps: Vec<String>,
 }
 
@@ -268,8 +274,15 @@ pub(crate) fn decode_video(mp4: &[u8], max_frames: usize) -> Result<DecodedVideo
         ))));
     }
 
-    let mut pair_timestamps = Vec::with_capacity(frames.len() / 2);
-    for pair in 0..frames.len() / 2 {
+    // An odd sampled-frame count pads by repeating the last frame index, the
+    // reference sampler's padding, so the padded final pair's midpoint is the
+    // last frame's time and every temporal pair carries a timestamp.
+    if indices.len() % 2 == 1 {
+        let last = *indices.last().expect("non-empty frame sequence");
+        indices.push(last);
+    }
+    let mut pair_timestamps = Vec::with_capacity(indices.len() / 2);
+    for pair in 0..indices.len() / 2 {
         let midpoint = (indices[pair * 2] + indices[pair * 2 + 1]) / 2.0;
         pair_timestamps.push(format!("<{midpoint:.1} seconds>"));
     }
