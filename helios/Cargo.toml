@@ -32,7 +32,7 @@ rdma = ["flare-selene/rdma"]
 [dependencies]
 rayon = "1.12"
 flare-eos = { path = "../eos" }
-tinymp4 = { git = "https://github.com/lukealonso/tinymp4", rev = "216edeaed38ee8c8bf9ac291fc5c529779eb1acf", default-features = false, features = ["nvdec", "nvenc"] }
+tinymp4 = { git = "https://github.com/pfn/tinymp4", rev = "c049699175b0d02557390fc4fe00a1fdea0d51c3", default-features = false, features = ["nvdec", "nvenc"] }
 deepseek-recipe = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "5a548e5caf206009cef9b3c7266c4dd7d29a7553", optional = true }
 deepseek-recipe-core = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "5a548e5caf206009cef9b3c7266c4dd7d29a7553", optional = true }
 deepseek-recipe-encoding = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "5a548e5caf206009cef9b3c7266c4dd7d29a7553", optional = true }
