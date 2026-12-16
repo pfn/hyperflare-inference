@@ -231,7 +231,11 @@ impl QwenProcessor {
                 }
                 current += (end - offset) as i64;
             } else {
-                let (expected, height, width) = runs[run];
+                let &(expected, height, width) = runs.get(run).ok_or_else(|| {
+                    Error::frontend(FrontendError::Input(Failure::new(
+                        "expanded vision span has no prepared grid",
+                    )))
+                })?;
                 if expected != modality || end - offset != (height * width) as usize {
                     return Err(Error::frontend(FrontendError::Input(Failure::new(
                         "expanded vision span does not match its grid",
