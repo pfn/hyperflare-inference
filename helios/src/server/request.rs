@@ -1442,6 +1442,53 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn describe_videos_rejects_before_decoding_when_unsupported_or_malformed() {
+        use crate::frontend::images::{ImageLimits, ImageSettings, QwenImageSettings};
+
+        // No processor: rejected without any decode work.
+        let error = describe_videos(&["data:video/mp4;base64,AAAA".into()], None, 0, 0).unwrap_err();
+        assert!(
+            error.to_string().contains("does not support video inputs"),
+            "{error}"
+        );
+
+        // A video-incapable processor: rejected before decode as well.
+        let processor =
+            ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let error =
+            describe_videos(&["data:video/mp4;base64,AAAA".into()], Some(&processor), 0, 0)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("does not support video inputs"),
+            "{error}"
+        );
+
+        // A video-capable processor rejects non-MP4 data URLs without decode.
+        let processor = ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65536,
+                position_side: 48,
+                image_token_id: 248056,
+                video_token_id: 248057,
+            }),
+            ImageLimits::default(),
+        )
+        .unwrap();
+        let error = describe_videos(
+            &["data:video/webm;base64,AAAA".into()],
+            Some(&processor),
+            0,
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("requires a base64 MP4 data URL"),
+            "{error}"
+        );
+    }
 }
 
 fn describe_images(
@@ -1575,6 +1622,14 @@ fn describe_videos(
     let mut videos = Vec::new();
     let mut video_patches = 0usize;
     let mut overrun = None;
+    // Reject a video-incapable core before decoding anything: the decode is
+    // the expensive part of admission.
+    if !sources.is_empty() && !processor.is_some_and(|p| p.video_feature_token().is_some()) {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support video inputs",
+        ));
+    }
     for (index, url) in sources.iter().enumerate() {
         let processor = processor.ok_or_else(|| {
             Error::admission(
@@ -1582,6 +1637,8 @@ fn describe_videos(
                 "prepared model does not support video inputs",
             )
         })?;
+        // Reject an over-count request before paying for the next decode.
+        processor.check_batch(images + index + 1, image_patches)?;
         let data = url
             .strip_prefix("data:video/mp4;base64,")
             .ok_or_else(|| {
@@ -1610,38 +1667,41 @@ fn describe_videos(
                 "encoded video exceeds the configured byte limit",
             ));
         }
-        // The container walk runs once here for the frame budget and again inside
-        // decode_video; it is trivial next to decoding.
         let track = tinymp4::isom::demux_h264_progressive_mp4(&bytes).map_err(|error| {
             Error::admission(
                 AdmissionError::Video,
                 format!("video container could not be demuxed: {error}"),
             )
         })?;
+        // The pre-decode budget uses the coded track extents: the decoder
+        // outputs the SPS display crop, whose frame grid can only be smaller,
+        // so the real geometry re-checks against the same caps below.
         let frame = processor
             .geometry(track.width as usize, track.height as usize)
             .map_err(|error| error.admission_context(AdmissionError::Video))?;
         let max_pairs = processor.limits().max_patches_per_image / frame.patches;
-        if max_pairs == 0 {
-            return Err(Error::admission(
-                AdmissionError::Video,
-                "video frame size exceeds the prepared vision capacity",
-            ));
-        }
-        let decoded = decode_video(&bytes, max_pairs * 2)
+        let decoded = decode_video(&track, max_pairs * 2)
             .map_err(|error| error.admission_context(AdmissionError::Video))?;
         let pairs = decoded.frames.len().div_ceil(2);
+        // Geometry comes from the decoded frames: the display crop, not the
+        // coded track extents, is what the patch packing consumes.
+        let first = decoded
+            .frames
+            .first()
+            .expect("decode_video returns at least one frame");
         let geometry = processor
-            .video_geometry(pairs, track.width as usize, track.height as usize)
+            .video_geometry(pairs, first.width(), first.height())
             .map_err(|error| error.admission_context(AdmissionError::Video))?;
         video_patches = video_patches
             .checked_add(geometry.patches)
             .ok_or_else(|| Error::admission(AdmissionError::Video, "video patch count overflow"))?;
-        if overrun.is_none() && video_patches > processor.limits().max_total_patches {
+        if overrun.is_none()
+            && image_patches + video_patches > processor.limits().max_total_patches
+        {
             overrun = Some(crate::frontend::images::ImageOverrun {
                 ordinal: images + index + 1,
-                width: track.width as usize,
-                height: track.height as usize,
+                width: first.width(),
+                height: first.height(),
                 tokens: geometry.tokens,
             });
         }
@@ -1649,8 +1709,8 @@ fn describe_videos(
             videos.push(VideoInput {
                 description: crate::frontend::images::ImageDescription {
                     identity: processor.semantic_video_identity(&decoded.frames),
-                    width: track.width as usize,
-                    height: track.height as usize,
+                    width: first.width(),
+                    height: first.height(),
                     geometry,
                 },
                 frames: std::sync::Arc::new(decoded.frames),

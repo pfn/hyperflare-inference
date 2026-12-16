@@ -9,7 +9,7 @@
 //! Qwen video processor through `ImageProcessor::process_frames`.
 
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use super::nv12::nv12_to_rgb;
 use super::*;
 use tinymp4::nvdec::{DecoderSession, NvdecLibrary};
@@ -29,107 +29,38 @@ pub(crate) struct DecodedVideo {
 
 /// One admitted video input: its description, sampled frames, and the
 /// per-pair timestamp text the Qwen layout renders into the prompt.
+#[derive(Debug)]
 pub(crate) struct VideoInput {
     pub description: ImageDescription,
     pub frames: Arc<Vec<RgbImage>>,
     pub pair_timestamps: Vec<String>,
 }
 
-fn decode_library() -> Result<&'static NvdecLibrary> {
-    static LIBRARY: OnceLock<Option<NvdecLibrary>> = OnceLock::new();
-    static LOAD_FAILURE: OnceLock<String> = OnceLock::new();
-    let library = LIBRARY.get_or_init(|| match NvdecLibrary::load() {
-        Ok(library) => {
-            // The first cuMemcpy2DAsync_v2 call in this process has been
-            // observed to fail with CUDA_ERROR_INVALID_VALUE on this driver
-            // even with valid parameters, while every subsequent call
-            // succeeds. A discarded warm-up copy absorbs that first call.
-            // Investigate the root cause; remove this when the first call
-            // succeeds (criterion: decode works without the warm-up).
-            warm_up_memcpy2d(&library);
-            Some(library)
-        }
-        Err(error) => {
-            let _ = LOAD_FAILURE.set(error.to_string());
-            None
-        }
-    });
-    library.as_ref().ok_or_else(|| {
-        Error::frontend(FrontendError::Input(Failure::new(format!(
-            "video input requires the NVDEC driver library: {}",
-            LOAD_FAILURE.get().cloned().unwrap_or_default()
-        ))))
-    })
-}
-
-/// Performs one discarded device-to-device `cuMemcpy2DAsync_v2` so the
-/// first real copy of a session does not hit the first-call failure described
-/// in [`decode_library`].
-fn warm_up_memcpy2d(_library: &NvdecLibrary) {
-    let Ok(context) = primary_context() else {
-        return;
-    };
-    // The first large cuMemcpy2DAsync_v2 issued through a driver handle that
-    // was dlopened before the CUDA context existed fails with
-    // CUDA_ERROR_INVALID_VALUE on this driver branch, while the same call
-    // through a handle loaded afterwards succeeds and unblocks every later
-    // copy. Warm up through a freshly loaded handle. Investigate the root
-    // cause; remove when the first real copy succeeds (criterion: decode
-    // works without this warm-up).
-    let Ok(library) = (unsafe { libloading::Library::new("libcuda.so.1") }) else {
-        return;
-    };
-    let push: libloading::Symbol<unsafe extern "system" fn(*mut c_void) -> i32> =
-        unsafe { library.get(b"cuCtxPushCurrent_v2\0") }.expect("push context");
-    let _guard = unsafe { push(context) };
-    unsafe {
-        let pitch_alloc: libloading::Symbol<unsafe extern "system" fn(*mut u64, *mut usize, usize, usize, u32) -> i32> =
-            library.get(b"cuMemAllocPitch_v2\0").expect("pitch alloc");
-        let memcpy: libloading::Symbol<unsafe extern "system" fn(*const (), *mut c_void) -> i32> =
-            library.get(b"cuMemcpy2DAsync_v2\0").expect("memcpy2d");
-        let mut src = 0u64;
-        let mut pitch = 0usize;
-        if pitch_alloc(&mut src, &mut pitch, 640, 360, 16) != 0 {
-            return;
-        }
-        #[repr(C)]
-        struct WarmUp {
-            head: [u8; 24],
-            src_memory_type: u32,
-            _pad: u32,
-            _src_host: [u8; 8],
-            src_device: u64,
-            _src_array: [u8; 8],
-            src_pitch: usize,
-            dst_head: [u8; 24],
-            _dst_host: [u8; 8],
-            dst_device: u64,
-            _dst_array: [u8; 8],
-            dst_pitch: usize,
-            width_in_bytes: usize,
-            height: usize,
-            tail: [u8; 64],
-        }
-        let params = WarmUp {
-            head: [0; 24],
-            src_memory_type: 2,
-            _pad: 0,
-            _src_host: [0; 8],
-            src_device: src,
-            _src_array: [0; 8],
-            src_pitch: 640,
-            dst_head: [0; 24],
-            _dst_host: [0; 8],
-            dst_device: src,
-            _dst_array: [0; 8],
-            dst_pitch: pitch,
-            width_in_bytes: 640,
-            height: 360,
-            tail: [0; 64],
-        };
-        let _ = memcpy(&params as *const WarmUp as *const (), std::ptr::null_mut());
-        std::mem::forget(library);
+fn decode_library() -> Result<std::sync::Arc<NvdecLibrary>> {
+    static LIBRARY: std::sync::Mutex<Option<std::sync::Arc<NvdecLibrary>>> =
+        std::sync::Mutex::new(None);
+    let mut cached = LIBRARY.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(library) = &*cached {
+        return Ok(library.clone());
     }
+    // A failed load is not cached: the next request retries, matching the
+    // primary-context policy, so transient driver setup failures do not
+    // poison the process.
+    let library = NvdecLibrary::load().map_err(|error| {
+        Error::frontend(FrontendError::Input(Failure::new(error.to_string())))
+    })?;
+    // The first cuMemcpy2DAsync_v2 call in this process has been observed to
+    // fail with CUDA_ERROR_INVALID_VALUE on this driver even with valid
+    // parameters, while every subsequent call succeeds. A discarded warm-up
+    // copy through the loaded library absorbs that first call. Investigate
+    // the root cause; remove this when the first call succeeds (criterion:
+    // decode works without the warm-up).
+    if let Ok(context) = primary_context() {
+        let _ = unsafe { library.warm_up(context) };
+    }
+    let library = std::sync::Arc::new(library);
+    *cached = Some(library.clone());
+    Ok(library)
 }
 
 /// Retains the primary context of device 0 for the process lifetime; NVDEC
@@ -137,31 +68,29 @@ fn warm_up_memcpy2d(_library: &NvdecLibrary) {
 /// the next request retries, so transient pressure at first use does not
 /// poison the process.
 fn primary_context() -> Result<*mut c_void> {
-    static CONTEXT: std::sync::Mutex<Option<std::result::Result<usize, String>>> =
-        std::sync::Mutex::new(None);
-    let mut cached = CONTEXT.lock().expect("video context lock");
-    if let Some(retained) = &*cached {
-        return match retained {
-            Ok(context) => Ok(*context as *mut c_void),
-            Err(message) => Err(Error::frontend(FrontendError::Input(Failure::new(
-                message.clone(),
-            )))),
-        };
+    static CONTEXT: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+    {
+        let cached = CONTEXT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(context) = *cached {
+            return Ok(context as *mut c_void);
+        }
     }
-    let computed = unsafe { retain_primary_context() };
-    if let Ok(context) = computed {
-        *cached = Some(Ok(context));
-    }
-    computed.map(|context| context as *mut c_void).map_err(|message| {
+    // Retain outside the lock: cuInit and the first retain block on driver
+    // startup, and concurrent first uses are safe (the retain is refcounted).
+    let context = unsafe { retain_primary_context() }.map_err(|message| {
         Error::frontend(FrontendError::Input(Failure::new(message)))
-    })
+    })?;
+    let mut cached = CONTEXT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cached = Some(context);
+    Ok(context as *mut c_void)
 }
 
 unsafe fn retain_primary_context() -> std::result::Result<usize, String> {
-    let library = match libloading::Library::new("libcuda.so.1") {
-        Ok(library) => library,
-        Err(error) => return Err(format!("failed to load libcuda: {error}")),
-    };
+    unsafe {
+        let library = match libloading::Library::new("libcuda.so.1") {
+            Ok(library) => library,
+            Err(error) => return Err(format!("failed to load libcuda: {error}")),
+        };
         // cuInit, cuDeviceGet, and cuDevicePrimaryCtxRetain_v2 have distinct
         // signatures; bind each through a correctly typed local instead.
         let cu_init: libloading::Symbol<unsafe extern "system" fn(u32) -> i32> =
@@ -218,87 +147,101 @@ unsafe fn retain_primary_context() -> std::result::Result<usize, String> {
         // never released.
         std::mem::forget(library);
         Ok(context as usize)
+    }
 }
 
 /// Decodes one base64-free MP4 buffer and samples frames at [`SAMPLING_FPS`].
 ///
-/// The source rate comes from the container's nominal frame rate; streams
-/// reporting zero use the reference processor's 24 fps fallback. Kept frame
-/// `i` is the display frame at source index `(i * source_rate / sampling)`
-/// — the same even spacing the reference sampler produces. At most
-/// `max_frames` frames are kept; decoding stops once the cap is reached.
-pub(crate) fn decode_video(mp4: &[u8], max_frames: usize) -> Result<DecodedVideo> {
+/// The source rate is the track's exact per-sample rate (its rounded u32
+/// frame rate zeroes out sub-1 fps sources). Kept frame `i` is the display
+/// frame at source index `(i * source_rate / sampling)` — the same even
+/// spacing the reference sampler produces. Sources at or below the sampling
+/// rate keep every frame: a step below one would repeat keep indices and
+/// drop frames with wrong timestamps. Feeding interleaves with reception and
+/// stops once the frame budget is kept, so decode cost follows the budget
+/// rather than the clip length.
+pub(crate) fn decode_video(
+    track: &tinymp4::isom::DemuxedVideoTrack,
+    max_frames: usize,
+) -> Result<DecodedVideo> {
     if max_frames == 0 {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
             "video frame budget is zero",
         ))));
     }
-    let track = tinymp4::isom::demux_h264_progressive_mp4(mp4).map_err(|error| {
-        Error::frontend(FrontendError::Input(Failure::new(format!(
-            "video container could not be demuxed: {error}"
-        ))))
-    })?;
-    let source_rate = if track.fps == 0 { 24.0 } else { track.fps as f64 };
     let library = decode_library()?;
     let context = primary_context()?;
-    let mut session = DecoderSession::new(library, context, 1_000_000).map_err(|error| {
+    let mut session = DecoderSession::new(&library, context, 1_000_000).map_err(|error| {
         Error::frontend(FrontendError::Input(Failure::new(format!(
             "video decode session failed to start: {error}"
         ))))
     })?;
-    for sample in &track.samples {
-        session
-            .feed(&sample.annexb, Some(sample.timestamp_us))
-            .map_err(|error| {
-                Error::frontend(FrontendError::Input(Failure::new(format!(
-                    "video decode failed: {error}"
-                ))))
-            })?;
-    }
-    session.finish().map_err(|error| {
-        Error::frontend(FrontendError::Input(Failure::new(format!(
-            "video decode failed: {error}"
-        ))))
-    })?;
-
-    // Display frames arrive in source order; keep the frame at source index
-    // `(i * source_rate / sampling)` for each kept-frame ordinal i.
+    let source_rate = if track.duration_us > 0 {
+        track.samples.len() as f64 * 1_000_000.0 / track.duration_us as f64
+    } else {
+        f64::from(track.fps)
+    };
     let step = source_rate / SAMPLING_FPS;
+    let keep_every_frame = step < 1.0;
     let mut frames = Vec::new();
     let mut indices = Vec::new();
     let mut display_index = 0usize;
     let mut next_kept = 0usize;
-    while let Some(output) = session.recv().map_err(|error| {
+    let mut samples = track.samples.iter();
+    let mut fed_everything = false;
+    let decode_error = |error: String| {
         Error::frontend(FrontendError::Input(Failure::new(format!(
             "video decode failed: {error}"
         ))))
-    })? {
-        if next_kept >= max_frames {
+    };
+    loop {
+        while let Some(output) = session.recv().map_err(|error| decode_error(error.to_string()))? {
+            let keep_at = ((next_kept as f64) * step).floor() as usize;
+            if keep_every_frame || display_index == keep_at {
+                let image = nv12_to_rgb(&output.nv12, output.width as usize, output.height as usize)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Input(Failure::new(format!(
+                            "decoded frame conversion failed: {error}"
+                        ))))
+                    })?;
+                frames.push(image);
+                indices.push(display_index as f64 / source_rate);
+                next_kept += 1;
+                if next_kept >= max_frames {
+                    // The frame budget is met; drop the session and stop
+                    // decoding. The session teardown absorbs any queued
+                    // display frames.
+                    return sampled_video(frames, indices);
+                }
+            }
+            display_index += 1;
+        }
+        if fed_everything {
             break;
         }
-        let keep_at = ((next_kept as f64) * step).floor() as usize;
-        if display_index == keep_at {
-            let image = nv12_to_rgb(&output.nv12, output.width as usize, output.height as usize)
-                .map_err(|error| {
-                    Error::frontend(FrontendError::Input(Failure::new(format!(
-                        "decoded frame conversion failed: {error}"
-                    ))))
-                })?;
-            frames.push(image);
-            indices.push(display_index as f64 / source_rate);
-            next_kept += 1;
+        match samples.next() {
+            Some(sample) => session
+                .feed(&sample.annexb, Some(sample.timestamp_us))
+                .map_err(|error| decode_error(error.to_string()))?,
+            None => {
+                session.finish().map_err(|error| decode_error(error.to_string()))?;
+                fed_everything = true;
+            }
         }
-        display_index += 1;
     }
+    sampled_video(frames, indices)
+}
+
+/// Builds the sampled video from the kept frames: pads an odd count by
+/// repeating the last kept index (the reference sampler's padding) so the
+/// final pair's midpoint is the last frame's time, then renders one
+/// `<seconds>` timestamp per temporal pair.
+fn sampled_video(frames: Vec<RgbImage>, mut indices: Vec<f64>) -> Result<DecodedVideo> {
     if frames.is_empty() {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
             "video contains no decodable frames",
         ))));
     }
-
-    // An odd sampled-frame count pads by repeating the last frame index, the
-    // reference sampler's padding, so the padded final pair's midpoint is the
-    // last frame's time and every temporal pair carries a timestamp.
     if indices.len() % 2 == 1 {
         let last = *indices.last().expect("non-empty frame sequence");
         indices.push(last);
@@ -338,7 +281,7 @@ mod tests {
             return;
         };
         let context = primary_context().expect("primary context");
-        warm_up_memcpy2d(&nvdec);
+        let _ = unsafe { nvdec.warm_up(context) };
 
         let stream = {
             let library = unsafe { libloading::Library::new("libcuda.so.1") }.expect("load libcuda");
@@ -400,7 +343,8 @@ mod tests {
         let mp4 = tinymp4::mux_mp4(&clip, None).expect("mux");
 
         // 8 fps source sampled at 2 fps keeps every 4th frame: 8 of 32.
-        let decoded = decode_video(&mp4, 8).expect("decode and sample");
+        let track = tinymp4::isom::demux_h264_progressive_mp4(&mp4).expect("demux");
+        let decoded = decode_video(&track, 8).expect("decode and sample");
         assert_eq!(decoded.frames.len(), 8);
         assert_eq!(decoded.pair_timestamps.len(), 4);
         assert_eq!(decoded.pair_timestamps[0], "<0.2 seconds>");

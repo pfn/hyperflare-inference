@@ -17,6 +17,40 @@ use super::*;
 /// Stream color-space signaling is not read; sources that signal a different
 /// matrix convert with shifted colors. Both dimensions must be even because
 /// NV12 chroma is 2x2 subsampled.
+// Fixed-point BT.709 limited-range coefficients scaled by 2^13, rounding on
+// the final shift. Precomputed as consts: the per-call tables dominated small
+// frame conversions.
+const SCALE: i32 = 1 << 13;
+const HALF: i32 = SCALE / 2;
+const LUMA: i32 = 9539;
+// 1.7927 for Cr into R.
+const CR_TO_R: i32 = 14686;
+// -0.2132 for Cb into G.
+const CB_TO_G: i32 = -1747;
+// -0.5329 for Cr into G.
+const CR_TO_G: i32 = -4365;
+// 2.1124 for Cb into B.
+const CB_TO_B: i32 = 17305;
+// 255/219 for the limited-range luma lift.
+const LUMA_TERM: [i32; 256] = {
+    let mut out = [0i32; 256];
+    let mut value = 0;
+    while value < 256 {
+        out[value] = (value as i32 - 16) * LUMA;
+        value += 1;
+    }
+    out
+};
+const CHROMA_TERM: [i32; 256] = {
+    let mut out = [0i32; 256];
+    let mut value = 0;
+    while value < 256 {
+        out[value] = value as i32 - 128;
+        value += 1;
+    }
+    out
+};
+
 pub(crate) fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Result<RgbImage> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
@@ -31,24 +65,7 @@ pub(crate) fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Result<Rg
         ))));
     }
 
-    // Fixed-point coefficients scaled by 2^13, rounding on the final shift.
-    const SCALE: i32 = 1 << 13;
-    const HALF: i32 = SCALE / 2;
-    // 255/219 for the limited-range luma lift.
-    const LUMA: i32 = 9539;
-    // 1.7927 for Cr into R.
-    const CR_TO_R: i32 = 14686;
-    // -0.2132 for Cb into G.
-    const CB_TO_G: i32 = -1747;
-    // -0.5329 for Cr into G.
-    const CR_TO_G: i32 = -4365;
-    // 2.1124 for Cb into B.
-    const CB_TO_B: i32 = 17305;
-
-    let luma_term: Vec<i32> = (0..256)
-        .map(|value| (value - 16) * LUMA)
-        .collect();
-    let chroma_terms: Vec<i32> = (0..256).map(|value| value - 128).collect();
+    // HALF rounds the final 2^13 shift.
     let clamp = |value: i32| value.clamp(0, 255) as u8;
 
     let chroma_width = width / 2;
@@ -60,9 +77,9 @@ pub(crate) fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Result<Rg
         for x in 0..width {
             let u = chroma_row[(x / 2) * 2] as usize;
             let v = chroma_row[(x / 2) * 2 + 1] as usize;
-            let base = luma_term[luma_row[x] as usize];
-            let cb = chroma_terms[u];
-            let cr = chroma_terms[v];
+            let base = LUMA_TERM[luma_row[x] as usize];
+            let cb = CHROMA_TERM[u];
+            let cr = CHROMA_TERM[v];
             out_row[x * 3] = clamp((base + cr * CR_TO_R + HALF) >> 13);
             out_row[x * 3 + 1] = clamp((base + cb * CB_TO_G + cr * CR_TO_G + HALF) >> 13);
             out_row[x * 3 + 2] = clamp((base + cb * CB_TO_B + HALF) >> 13);
