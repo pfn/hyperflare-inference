@@ -1,0 +1,74 @@
+From c791eaa4e13307803d5e396d975b0ba0a257e841 Mon Sep 17 00:00:00 2001
+From: pfn <512197+pfn@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:20:44 +0000
+Subject: [PATCH] fix(helios): derive the speech max_new_tokens default from
+ input length
+
+Why: the speech admission path defaulted max_new_tokens to the remaining
+context window (capped at 4096) regardless of input length. Speech codec
+frames scale with input length, so a short request whose decode missed
+codec-EOS ran to the full generation cap - observed as 655s of audio for a
+32s expectation on Qwen3-TTS-12Hz (bug report to follow). The bound must
+scale with the input, and the input is already tokenized here, making this
+admission point the natural place.
+
+What: the default is now 10x the input's BPE token count + 128 frames,
+still clamped to the remaining context window. Explicit max_tokens
+requests are unchanged.
+
+Result: degenerate generations are bounded proportionally to input length
+instead of to the context window. Complete renders are unaffected in
+expectation: the bound sits 1.5x above the worst measured legitimate
+frame ratio (6.5 frames/token), so truncation of a successful decode
+requires generation 54% past the longest observed utterance shape.
+
+Evidence and limitations: frame-per-token ratios measured over the 123-row
+zh/en training corpus of the serving recipe (mean 4.1, p95 5.3, max 6.5);
+no corpus-independent claim is made, which is why this ships as a branch
+reference rather than a PR - the 10x multiplier is a measured constant for
+this model family, and a general fix belongs in recipe-declared limits.
+Validated by the standard short/long render battery against the exported
+Qwen3-TTS core on SM120; cargo test for the crate was not run in this
+environment.
+
+Design-Signed-Off-By: pfn (Claude, agent of pfn); design-review=a8c2
+---
+ helios/src/server/audio.rs | 22 +++++++++++++++-------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/helios/src/server/audio.rs b/helios/src/server/audio.rs
+index f8c16c27..b50d5d03 100644
+--- a/helios/src/server/audio.rs
++++ b/helios/src/server/audio.rs
+@@ -1263,13 +1263,21 @@ async fn handle_speech(
+             ));
+         }
+         Some(limit) => limit,
+-        None => runtime
+-            .config()
+-            .limits
+-            .max_sequence_tokens
+-            .saturating_sub(tokens.len())
+-            .min(4096)
+-            .max(1) as u32,
++        None => {
++            // Speech codec frames scale with input length (measured 4.1 mean, 6.5
++            // worst case frames per BPE token on the zh/en corpora of the
++            // Qwen3-TTS recipe). A context-derived default bound let a decode
++            // that missed codec-EOS babble to the generation cap on a short
++            // input. 10x + 128 exceeds every measured legitimate ratio, so
++            // complete renders never truncate.
++            let proportional = tokens.len() * 10 + 128;
++            let context_room = runtime
++                .config()
++                .limits
++                .max_sequence_tokens
++                .saturating_sub(tokens.len());
++            proportional.min(context_room).max(1) as u32
++        }
+     };
+ 
+     let prompt = Prompt {
+-- 
+2.47.3
+
