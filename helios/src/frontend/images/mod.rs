@@ -70,7 +70,9 @@ impl Default for ImageLimits {
     fn default() -> Self {
         Self {
             max_input_pixels: 64 * 1024 * 1024,
-            max_encoded_bytes: 32 * 1024 * 1024,
+            // Media byte floor: matches the raised recipe `image_bytes` knob so
+            // cores exported with it admit large media without a re-export.
+            max_encoded_bytes: 128 * 1024 * 1024,
             max_images: 16_384,
             max_patches_per_image: 16_384,
             max_total_patches: 16_384,

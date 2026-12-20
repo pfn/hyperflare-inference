@@ -174,7 +174,9 @@ impl Default for ServerConfig {
             queue_capacity: 16,
             event_capacity: 128,
             frontend_workers: 2,
-            max_body_bytes: 32 * 1024 * 1024,
+            // Media byte floor: matches the raised recipe `image_bytes` knob
+            // (128 MiB) plus headroom for base64 inflation on the wire.
+            max_body_bytes: 128 * 1024 * 1024,
             api_key: None,
             served_names: Vec::new(),
             thinking_token_budget: None,
@@ -649,9 +651,12 @@ impl Server {
                 Some(&frontend),
             )?;
         }
+        // 512 MiB admits four 128 MiB media inputs at the recipe's decoded-byte
+        // accounting; base64 inflation makes the true wire cost higher, which
+        // the recipe's own formula under-provisions the same way.
         if !(1..=64).contains(&config.frontend_workers)
             || config.max_body_bytes == 0
-            || config.max_body_bytes > 256 * 1024 * 1024
+            || config.max_body_bytes > 512 * 1024 * 1024
         {
             return Err("invalid HTTP admission limits".into());
         }
