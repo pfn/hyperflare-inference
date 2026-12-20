@@ -138,7 +138,16 @@ pub(crate) fn prepare_input(
                     let video_expansion = videos
                         .get(video)
                         .ok_or("video placeholders exceed prepared videos")?;
-                    token_expansions.push((position, video_expansion.inserted_tokens() - 1));
+                    // Qwen form: per group, timestamp text + vision markers
+                    // around the group's S video tokens.
+                    let pairs = video_expansion.geometry.grid_thw[0] as usize;
+                    let segment_tokens = video_expansion.geometry.tokens / pairs;
+                    let inserted: usize = video_expansion
+                        .group_prefixes
+                        .iter()
+                        .map(|ts| ts.len() + segment_tokens + 2)
+                        .sum();
+                    token_expansions.push((position, inserted - 1));
                     expansion_inputs.push(ExpansionInput::Video(video));
                     video += 1;
                 }

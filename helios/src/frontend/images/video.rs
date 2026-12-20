@@ -22,18 +22,21 @@ pub(crate) const SAMPLING_FPS: f64 = 2.0;
 pub(crate) struct DecodedVideo {
     /// RGB frames in presentation order, one per temporal segment input.
     pub frames: Vec<RgbImage>,
-    /// One `<seconds>` timestamp string per temporal pair, rendered with one
-    /// decimal place from the sampled frame indices and the source rate.
-    pub pair_timestamps: Vec<String>,
+    /// Midpoint time of each temporal pair, in seconds from video start.
+    pub pair_times: Vec<f64>,
+    /// Time of each temporal pair's first frame, in seconds. The Muse
+    /// Glimmer prompt form stamps pairs with their first frame.
+    pub pair_start_times: Vec<f64>,
 }
 
 /// One admitted video input: its description, sampled frames, and the
-/// per-pair timestamp text the Qwen layout renders into the prompt.
+/// per-pair times the layout renders into the prompt.
 #[derive(Debug)]
 pub(crate) struct VideoInput {
     pub description: ImageDescription,
     pub frames: Arc<Vec<RgbImage>>,
-    pub pair_timestamps: Vec<String>,
+    pub pair_times: Vec<f64>,
+    pub pair_start_times: Vec<f64>,
 }
 
 fn decode_library() -> Result<std::sync::Arc<NvdecLibrary>> {
@@ -246,14 +249,16 @@ fn sampled_video(frames: Vec<RgbImage>, mut indices: Vec<f64>) -> Result<Decoded
         let last = *indices.last().expect("non-empty frame sequence");
         indices.push(last);
     }
-    let mut pair_timestamps = Vec::with_capacity(indices.len() / 2);
+    let mut pair_times = Vec::with_capacity(indices.len() / 2);
+    let mut pair_start_times = Vec::with_capacity(indices.len() / 2);
     for pair in 0..indices.len() / 2 {
-        let midpoint = (indices[pair * 2] + indices[pair * 2 + 1]) / 2.0;
-        pair_timestamps.push(format!("<{midpoint:.1} seconds>"));
+        pair_times.push((indices[pair * 2] + indices[pair * 2 + 1]) / 2.0);
+        pair_start_times.push(indices[pair * 2]);
     }
     Ok(DecodedVideo {
         frames,
-        pair_timestamps,
+        pair_times,
+        pair_start_times,
     })
 }
 
@@ -346,8 +351,11 @@ mod tests {
         let track = tinymp4::isom::demux_h264_progressive_mp4(&mp4).expect("demux");
         let decoded = decode_video(&track, 8).expect("decode and sample");
         assert_eq!(decoded.frames.len(), 8);
-        assert_eq!(decoded.pair_timestamps.len(), 4);
-        assert_eq!(decoded.pair_timestamps[0], "<0.2 seconds>");
+        assert_eq!(decoded.pair_times.len(), 4);
+        assert_eq!(decoded.pair_start_times.len(), 4);
+        // 8 fps source: kept frames 0, 4, 8, ...; first pair spans 0 s and 0.5 s.
+        assert!((decoded.pair_times[0] - 0.25).abs() < 1e-9, "{:?}", decoded.pair_times[0]);
+        assert!((decoded.pair_start_times[0]).abs() < 1e-9);
         for frame in &decoded.frames {
             assert_eq!((frame.width(), frame.height()), (WIDTH, HEIGHT));
         }

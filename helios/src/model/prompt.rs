@@ -55,20 +55,45 @@ pub fn prepare_image_inputs(
     {
         return Err("prepared input contract does not support video inputs".into());
     }
-    let video_expansions = videos
-        .iter()
-        .map(|video| {
-            Ok(crate::frontend::images::VideoExpansion {
-                geometry: video.description.geometry,
-                identity: video.description.identity,
-                timestamps: video
-                    .pair_timestamps
-                    .iter()
-                    .map(|timestamp| frontend.encode(timestamp, false))
-                    .collect::<Result<Vec<_>>>()?,
+    // The prompt form is the layout's: Qwen stamps each temporal pair with
+    // its midpoint; Muse Glimmer stamps it with its first frame. A layout
+    // without video expansion rejects videos via the layout match below.
+    let video_expansions = match config.contract.frontend.image_layout {
+        Some(ImageLayoutKind::Qwen) => videos
+            .iter()
+            .map(|video| {
+                Ok(crate::frontend::images::VideoExpansion {
+                    geometry: video.description.geometry,
+                    identity: video.description.identity,
+                    group_prefixes: video
+                        .pair_times
+                        .iter()
+                        .map(|time| frontend.encode(&format!("<{:.1} seconds>", *time), false))
+                        .collect::<Result<Vec<_>>>()?,
+                })
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?,
+        Some(ImageLayoutKind::Windowed) => videos
+            .iter()
+            .map(|video| {
+                Ok(crate::frontend::images::VideoExpansion {
+                    geometry: video.description.geometry,
+                    identity: video.description.identity,
+                    group_prefixes: video
+                        .pair_start_times
+                        .iter()
+                        .map(|time| frontend.encode(&format!("Time: {:.1}s", *time), false))
+                        .collect::<Result<Vec<_>>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => {
+            if !videos.is_empty() {
+                return Err("prepared input contract does not support video inputs".into());
+            }
+            Vec::new()
+        }
+    };
     let mut prepared = match config.contract.frontend.image_layout {
         Some(ImageLayoutKind::Bracketed | ImageLayoutKind::Windowed) => {
             crate::frontend::images::layouts::bracketed::prepare_input(
@@ -1618,7 +1643,8 @@ mod tests {
                 geometry,
             },
             frames: Arc::new(frames),
-            pair_timestamps: timestamps.iter().map(|t| t.to_string()).collect(),
+            pair_times: vec![0.2, 0.6],
+            pair_start_times: vec![0.0, 0.4],
         }];
         let prepared =
             prepare_image_inputs(&config, &frontend, Some(&processor), &rendered, vec![], videos)
@@ -1766,7 +1792,8 @@ mod tests {
                 geometry,
             },
             frames: Arc::new(frames),
-            pair_timestamps: vec!["<0.2 seconds>".into(), "<0.6 seconds>".into()],
+            pair_times: vec![0.2, 0.6],
+            pair_start_times: vec![0.0, 0.4],
         }];
         let prepared = prepare_image_inputs(
             &config, &frontend, Some(&processor), &rendered, images, videos,

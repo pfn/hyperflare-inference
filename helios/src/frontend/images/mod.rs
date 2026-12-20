@@ -291,25 +291,15 @@ pub struct ImagePrompt {
     pub rope_delta: i64,
 }
 
-/// Per-video expansion data for the Qwen layout, in video order.
+/// Per-video expansion data, in video order. The layout renders its own
+/// prompt form from the per-group timestamp prefixes.
 #[derive(Clone, Debug)]
 pub struct VideoExpansion {
     pub geometry: ImageGeometry,
     /// Semantic identity of the decoded video; the conditioning cache key.
     pub identity: [u8; 32],
-    /// Encoded `<x.x seconds>` timestamp tokens, one entry per temporal pair.
-    pub timestamps: Vec<Vec<u32>>,
-}
-
-impl VideoExpansion {
-    /// Total prompt tokens the expansion inserts for this video: the per-pair
-    /// timestamp text and, per pair, the vision markers and video tokens.
-    pub(crate) fn inserted_tokens(&self) -> usize {
-        let pairs = self.geometry.grid_thw[0] as usize;
-        let segment_tokens = self.geometry.tokens / pairs;
-        let timestamp_tokens: usize = self.timestamps.iter().map(|ts| ts.len()).sum();
-        timestamp_tokens + pairs * (segment_tokens + 2)
-    }
+    /// Encoded per-group timestamp text, one entry per temporal pair.
+    pub group_prefixes: Vec<Vec<u32>>,
 }
 
 /// Which request input a prompt expansion consumes: images and videos are

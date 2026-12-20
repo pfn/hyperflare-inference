@@ -1714,7 +1714,8 @@ fn describe_videos(
                     geometry,
                 },
                 frames: std::sync::Arc::new(decoded.frames),
-                pair_timestamps: decoded.pair_timestamps,
+                pair_times: decoded.pair_times,
+                pair_start_times: decoded.pair_start_times,
             });
         }
     }

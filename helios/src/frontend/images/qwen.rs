@@ -170,7 +170,7 @@ impl QwenProcessor {
                 let (vision_start, vision_end) =
                     vision_markers.expect("video placeholders were checked");
                 let pairs = video.geometry.grid_thw[0] as usize;
-                if video.timestamps.len() != pairs {
+                if video.group_prefixes.len() != pairs {
                     return Err(Error::frontend(FrontendError::Input(Failure::new(
                         "video timestamp count does not match its temporal pairs",
                     ))));
@@ -196,7 +196,7 @@ impl QwenProcessor {
                 // every temporal pair gets its own.
                 token_ids.pop();
                 mm_token_type_ids.pop();
-                for timestamp in &video.timestamps {
+                for timestamp in &video.group_prefixes {
                     token_ids.extend_from_slice(timestamp);
                     mm_token_type_ids.extend(std::iter::repeat_n(0, timestamp.len()));
                     token_ids.push(vision_start);
