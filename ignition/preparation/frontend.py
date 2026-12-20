@@ -264,7 +264,7 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
     if profile == "windowed_patch":
         base_keys = {"max_image_tokens", "image_mean", "image_std"}
         keys = set(payload)
-        if keys != base_keys and keys != (base_keys | {"envelope"}):
+        if not base_keys <= keys <= base_keys | {"envelope", "video_token_id"}:
             raise ValueError("unsupported windowed_patch image payload fields")
         image_mean = _validate_rgb_triple(payload["image_mean"], "image_mean", positive=False)
         image_std = _validate_rgb_triple(payload["image_std"], "image_std", positive=True)
@@ -297,6 +297,8 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
             if tokens["start_token"] == tokens["end_token"]:
                 raise ValueError("unsupported image processor envelope tokens")
             result["envelope"] = tokens
+        if "video_token_id" in payload:
+            result["video_token_id"] = _validate_uint32(payload["video_token_id"], "video_token_id")
         return result
     if profile == "area_budget":
         expected_keys = {"patch_size", "pooling_kernel_size", "max_soft_tokens"}
