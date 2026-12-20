@@ -630,6 +630,9 @@ pub(super) fn vision_json(
                 "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
+            Profile::WindowedPatch(c) => {
+                json!({"profile": "windowed_patch", "max_image_tokens": c.max_image_tokens})
+            }
         }
     });
     let mut value = json!({

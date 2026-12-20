@@ -70,13 +70,15 @@ pub fn prepare_image_inputs(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut prepared = match config.contract.frontend.image_layout {
-        Some(ImageLayoutKind::Bracketed) => crate::frontend::images::layouts::bracketed::prepare_input(
-            frontend,
-            processor,
-            rendered,
-            &images,
-            config.contract.frontend.image_tokens.as_ref(),
-        )?,
+        Some(ImageLayoutKind::Bracketed | ImageLayoutKind::Windowed) => {
+            crate::frontend::images::layouts::bracketed::prepare_input(
+                frontend,
+                processor,
+                rendered,
+                &images,
+                config.contract.frontend.image_tokens.as_ref(),
+            )?
+        }
         Some(ImageLayoutKind::RowBroken) => crate::frontend::images::layouts::row_broken::prepare_input(
             frontend,
             processor,
@@ -614,7 +616,8 @@ mod tests {
     #[test]
     fn every_image_layout_describes_history_larger_than_the_feature_window() {
         use crate::frontend::images::{DeepseekRowMajorImageSettings, ImageSettings,
-            MaxSidePatchMergeImageSettings, MimoImageSettings, QwenImageSettings};
+            MaxSidePatchMergeImageSettings, MimoImageSettings, QwenImageSettings,
+            WindowedPatchImageSettings};
         use crate::model::contract::{ImageSpan, ImageTokenLayout};
         let frontend = image_frontend();
         let token = |text: &str| frontend.encode(text, false).unwrap()[0];
@@ -641,6 +644,15 @@ mod tests {
                 image_token: "[IMG]".into(), image_break_token: "[IMG_BREAK]".into(),
                 image_end_token: "[IMG_END]".into(),
             }), "[IMG]", 4),
+            (ImageLayoutKind::Windowed, ImageSettings::WindowedPatch(WindowedPatchImageSettings {
+                max_image_tokens: 4096,
+                image_mean: [0.5; 3], image_std: [0.5; 3],
+                envelope: Some(crate::frontend::images::ImageEnvelopeTokens {
+                    start_token: "<img>".into(),
+                    end_token: "</img>".into(),
+                }),
+            }), "<image>", 4),
+
         ];
         for (layout, settings, placeholder, merge) in profiles {
             let initial = ImageProcessor::load(settings.clone(), Default::default()).unwrap();
