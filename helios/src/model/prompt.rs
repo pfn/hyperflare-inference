@@ -651,6 +651,7 @@ mod tests {
                     start_token: "<img>".into(),
                     end_token: "</img>".into(),
                 }),
+                video_token_id: None,
             }), "<image>", 4),
 
         ];

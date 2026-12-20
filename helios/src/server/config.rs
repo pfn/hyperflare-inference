@@ -2726,6 +2726,7 @@ mod tests {
                         start_token: "<|image_start|>".into(),
                         end_token: "<|image_end|>".into(),
                     }),
+                    video_token_id: None,
                 }),
                 ImageLimits {
                     patches_per_feature: 4,

@@ -30,6 +30,7 @@ pub(super) struct Processor {
     image_mean: [f32; 3],
     image_std: [f32; 3],
     pub(super) envelope: Option<patch_merge::Envelope>,
+    pub(super) video_token_id: Option<u32>,
 }
 
 impl Processor {
@@ -66,6 +67,7 @@ impl Processor {
             image_mean: settings.image_mean,
             image_std: settings.image_std,
             envelope,
+            video_token_id: settings.video_token_id,
         })
     }
 
@@ -506,7 +508,8 @@ mod tests {
                 start_token: "<|image_start|>".into(),
                 end_token: "<|image_end|>".into(),
             }),
-        }
+                    video_token_id: None,
+}
     }
 
     fn processor() -> ImageProcessor {

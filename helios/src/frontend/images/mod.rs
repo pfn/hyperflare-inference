@@ -468,6 +468,10 @@ pub struct WindowedPatchImageSettings {
     pub image_std: [f32; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<ImageEnvelopeTokens>,
+    /// Token the layout expands for video inputs; absent when the core
+    /// declares no video input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_token_id: Option<u32>,
 }
 #[derive(Clone)]
 enum Profile {
@@ -1226,11 +1230,13 @@ impl ImageProcessor {
         Ok(images)
     }
 
-    /// The token that bears vision features besides the image feature token:
-    /// the Qwen video pad. `None` for every other profile.
+    /// The token the layout expands for video inputs: the Qwen video pad or
+    /// the WindowedPatch profile's declared video token. `None` when the
+    /// profile defines no video input.
     pub fn video_feature_token(&self) -> Option<u32> {
         match &self.profile {
             Profile::Qwen(profile) => Some(profile.video_token_id),
+            Profile::WindowedPatch(profile) => profile.video_token_id,
             _ => None,
         }
     }

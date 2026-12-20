@@ -727,6 +727,9 @@ message WindowedPatchImageSettings {
   repeated float image_mean = 2;
   repeated float image_std = 3;
   ImageEnvelopeTokens envelope = 4;
+  // Token the layout expands for video inputs; absent when the core
+  // declares no video input.
+  optional uint32 video_token_id = 5;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;

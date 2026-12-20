@@ -436,7 +436,8 @@ mod tests {
                     start_token: "<|image_start|>".into(),
                     end_token: "<|image_end|>".into(),
                 }),
-            }),
+                            video_token_id: None,
+}),
         ];
         let mut covered = [false; 12];
         for variant in &settings {
@@ -948,6 +949,7 @@ mod tests {
                 start_token: "<|image_start|>".into(),
                 end_token: "<|image_end|>".into(),
             }),
+            video_token_id: None,
         }));
         let source = image(532, 980, 7);
         let description = processor.describe_image(&source).unwrap();

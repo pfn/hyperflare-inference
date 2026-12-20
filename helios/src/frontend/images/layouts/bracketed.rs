@@ -303,7 +303,8 @@ mod tests {
                 image_mean: [0.5; 3],
                 image_std: [0.5; 3],
                 envelope: None,
-            }),
+                            video_token_id: None,
+}),
             ImageLimits::default(),
         )
         .unwrap();
@@ -396,7 +397,8 @@ mod tests {
                     start_token: "<|image_start|>".into(),
                     end_token: "<|image_end|>".into(),
                 }),
-            }),
+                            video_token_id: None,
+}),
             ImageLimits {
                 max_patches_per_image: 16384,
                 max_total_patches: 16384,
@@ -470,7 +472,8 @@ mod tests {
                     start_token: "<|image_start|>".into(),
                     end_token: "<|image_end|>".into(),
                 }),
-            }),
+                            video_token_id: None,
+}),
             ImageLimits::default(),
         )
         .unwrap();
@@ -480,7 +483,8 @@ mod tests {
                 image_mean: [0.5; 3],
                 image_std: [0.5; 3],
                 envelope: None,
-            }),
+                            video_token_id: None,
+}),
             ImageLimits::default(),
         )
         .unwrap();

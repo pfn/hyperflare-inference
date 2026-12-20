@@ -269,6 +269,9 @@ pub(super) fn frontend_settings_for(
                             }),
                         );
                     }
+                    if let Some(video_token_id) = config.video_token_id {
+                        map.insert("video_token_id".into(), serde_json::json!(video_token_id));
+                    }
                     serde_json::json!({"windowed_patch": serde_json::Value::Object(map)})
                 }
             })
@@ -1269,6 +1272,7 @@ mod tests {
                 image_mean: vec![0.5; 3],
                 image_std: vec![0.5; 3],
                 envelope,
+                video_token_id: None,
             };
             let image_settings = wire::ImageSettings {
                 profile: Some(wire::image_settings::Profile::WindowedPatch(profile)),
