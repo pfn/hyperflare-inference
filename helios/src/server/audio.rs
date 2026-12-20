@@ -2293,6 +2293,7 @@ mod tests {
         use crate::model::{ModelConfig, SamplingRange, SamplingRanges};
 
         let mut cfg = ModelConfig {
+            video_feature_token: None,
             completion_token_capacity: 16,
             max_top_logprobs: 0,
             logprob_token_id_capacity: 0,

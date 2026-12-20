@@ -6983,6 +6983,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         let expected_ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0";
@@ -7078,6 +7079,7 @@ mod tests {
             false,
             ThpAdvice::Default,
             1,
+            None,
             None,
             None,
             None,

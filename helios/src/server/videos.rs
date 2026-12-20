@@ -1218,6 +1218,7 @@ pub(super) async fn create(
                     Some(&image_proc),
                     &rendered,
                     shared_inputs,
+                    Vec::new(),
                 )
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))
             };
