@@ -345,6 +345,7 @@ fn prepare_inference_inner(
     let videos = describe_videos(
         &rendered.video_sources,
         processor,
+        config.contract.vision.features_per_request,
         images.len(),
         image_patches,
     )?;
@@ -1448,7 +1449,8 @@ mod tests {
         use crate::frontend::images::{ImageLimits, ImageSettings, QwenImageSettings};
 
         // No processor: rejected without any decode work.
-        let error = describe_videos(&["data:video/mp4;base64,AAAA".into()], None, 0, 0).unwrap_err();
+        let error =
+            describe_videos(&["data:video/mp4;base64,AAAA".into()], None, 4096, 0, 0).unwrap_err();
         assert!(
             error.to_string().contains("does not support video inputs"),
             "{error}"
@@ -1458,7 +1460,7 @@ mod tests {
         let processor =
             ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
         let error =
-            describe_videos(&["data:video/mp4;base64,AAAA".into()], Some(&processor), 0, 0)
+            describe_videos(&["data:video/mp4;base64,AAAA".into()], Some(&processor), 4096, 0, 0)
                 .unwrap_err();
         assert!(
             error.to_string().contains("does not support video inputs"),
@@ -1480,6 +1482,7 @@ mod tests {
         let error = describe_videos(
             &["data:video/webm;base64,AAAA".into()],
             Some(&processor),
+            4096,
             0,
             0,
         )
@@ -1608,12 +1611,14 @@ fn describe_images(
     Ok((images, image_patches))
 }
 
-/// Describes a request's videos as sampled-frame vision inputs. The whole clip
-/// packs as one vision input, so the per-video patch budget is the single-input
-/// image budget and the request total shares the image patch budget.
+/// Describes a request's videos as sampled-frame vision inputs. Each clip is
+/// sampled in full and bounded by the model's per-request feature budget;
+/// prompt-time chunking splits it across vision inputs when one input cannot
+/// hold every temporal pair.
 fn describe_videos(
     sources: &[String],
     processor: Option<&ImageProcessor>,
+    features_per_request: usize,
     images: usize,
     image_patches: usize,
 ) -> Result<Vec<crate::frontend::images::video::VideoInput>> {
@@ -1679,10 +1684,42 @@ fn describe_videos(
         let frame = processor
             .geometry(track.width as usize, track.height as usize)
             .map_err(|error| error.admission_context(AdmissionError::Video))?;
-        let max_pairs = processor.limits().max_patches_per_image / frame.patches;
-        let decoded = decode_video(&track, max_pairs * 2)
+        let tokens_per_pair = frame.patches / processor.limits().patches_per_feature;
+        if tokens_per_pair == 0 || tokens_per_pair > features_per_request {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                "video frames exceed the model's per-request vision budget",
+            ));
+        }
+        // The request-level feature budget bounds duration — not the per-input
+        // patch cap, which prompt-time chunking works around. Reject
+        // over-budget videos instead of silently decoding a prefix: the model
+        // would otherwise answer from partial content with no signal.
+        let max_pairs = features_per_request / tokens_per_pair;
+        let estimated_pairs = (track.duration_us / 500_000 + 1) as usize;
+        if estimated_pairs > max_pairs {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                format!(
+                    "video needs about {estimated_pairs} temporal pairs ({} s); the model's vision budget supports {max_pairs} ({}) at this resolution",
+                    estimated_pairs / 2,
+                    max_pairs / 2,
+                ),
+            ));
+        }
+        let decoded = decode_video(&track, track.samples.len())
             .map_err(|error| error.admission_context(AdmissionError::Video))?;
         let pairs = decoded.frames.len().div_ceil(2);
+        if pairs > max_pairs {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                format!(
+                    "video needs {pairs} temporal pairs ({} s); the model's vision budget supports {max_pairs} ({}) at this resolution",
+                    pairs / 2,
+                    max_pairs / 2,
+                ),
+            ));
+        }
         // Geometry comes from the decoded frames: the display crop, not the
         // coded track extents, is what the patch packing consumes.
         let first = decoded
@@ -1705,19 +1742,19 @@ fn describe_videos(
                 tokens: geometry.tokens,
             });
         }
-        if overrun.is_none() {
-            videos.push(VideoInput {
-                description: crate::frontend::images::ImageDescription {
-                    identity: processor.semantic_video_identity(&decoded.frames),
-                    width: first.width(),
-                    height: first.height(),
-                    geometry,
-                },
-                frames: std::sync::Arc::new(decoded.frames),
-                pair_times: decoded.pair_times,
-                pair_start_times: decoded.pair_start_times,
-            });
-        }
+        // Always admit the full clip: an overrun surfaces as an admission
+        // error from check_budget below, never as a silently dropped tail.
+        videos.push(VideoInput {
+            description: crate::frontend::images::ImageDescription {
+                identity: processor.semantic_video_identity(&decoded.frames),
+                width: first.width(),
+                height: first.height(),
+                geometry,
+            },
+            frames: std::sync::Arc::new(decoded.frames),
+            pair_times: decoded.pair_times,
+            pair_start_times: decoded.pair_start_times,
+        });
     }
     if !sources.is_empty()
         && let Some(processor) = processor
