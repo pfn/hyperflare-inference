@@ -242,29 +242,161 @@ impl Processor {
         }
         Ok(result)
     }
+
+    /// Packs a sampled frame sequence as one video vision input: temporal
+    /// pairs of frames on one `[pairs, rows, cols]` patch grid, windowed per
+    /// temporal slice. The pixel layout per patch is `(temporal, channel,
+    /// y, x)` — temporal slot 0 carries the pair's even frame, slot 1 the odd
+    /// frame — matching the reference processor's video patchify order.
+    pub(super) fn process_frames(&self, frames: &[RgbImage]) -> Result<ProcessedImages> {
+        if frames.is_empty() {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video frame sequence is empty",
+            ))));
+        }
+        let mut padded: Vec<&RgbImage> = frames.iter().collect();
+        if padded.len() % 2 == 1 {
+            padded.push(padded.last().expect("non-empty frame sequence"));
+        }
+        let first = padded[0];
+        let frame_geometry = self.geometry(first.width, first.height)?;
+        for frame in &padded[1..] {
+            if frame.width != first.width || frame.height != first.height {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "video frames do not share one source size",
+                ))));
+            }
+        }
+        let pairs = padded.len() / 2;
+        let total = frame_geometry
+            .patches
+            .checked_mul(pairs)
+            .ok_or_else(|| Error::frontend(FrontendError::Input(Failure::new("patch count overflow"))))?;
+        self.limits.check_batch(1, total)?;
+        let per_slice_windows = windows(&frame_geometry).ok_or("invalid windowed-patch grid")?;
+        let windows_total = per_slice_windows
+            .checked_mul(pairs)
+            .ok_or_else(|| Error::frontend(FrontendError::Input(Failure::new("window count overflow"))))?;
+        let mut result = ProcessedImages {
+            geometry: vec![ImageGeometry {
+                height: frame_geometry.height,
+                width: frame_geometry.width,
+                grid_thw: [
+                    pairs as i64,
+                    frame_geometry.grid_thw[1],
+                    frame_geometry.grid_thw[2],
+                ],
+                patches: total,
+                tokens: total / (MERGE_SIZE * MERGE_SIZE),
+            }],
+            cu_seqlens: vec![0],
+            cu_window_seqlens: vec![0],
+            ..Default::default()
+        };
+        let pixel_width = FEATURES;
+        result.reserve_outputs(total, pixel_width, true, 1, 2)?;
+        result.cu_window_seqlens.reserve_exact(windows_total);
+        result.reverse_index.reserve_exact(total);
+        let normalized: [[f32; 256]; 3] = std::array::from_fn(|channel| {
+            std::array::from_fn(|value| {
+                (value as f32 - self.image_mean[channel] * 255.) / (self.image_std[channel] * 255.)
+            })
+        });
+        let resized: Vec<Vec<u8>> = padded
+            .iter()
+            .map(|frame| resize::lanczos(frame, frame_geometry.width, frame_geometry.height))
+            .collect();
+        let (grid_h, grid_w) = (frame_geometry.height / PATCH_SIZE, frame_geometry.width / PATCH_SIZE);
+        result.position_ids.resize(total, [0; 2]);
+        result.interpolation_indices.resize(total, [0; 4]);
+        result.interpolation_weights.resize(total, [0.; 4]);
+        result.pixel_values.resize(total * pixel_width, 0.);
+        let col_taps: Vec<_> = (0..grid_w).map(|col| taps(col, grid_w)).collect();
+        for pair in 0..pairs {
+            let slice_base = pair * frame_geometry.patches;
+            let (cu_window, reverse) =
+                window_plan(&frame_geometry).ok_or("invalid windowed-patch grid")?;
+            for row in 0..grid_h {
+                let (yi, yw) = taps(row, grid_h);
+                for (col, &(xi, xw)) in col_taps.iter().enumerate() {
+                    let packed = slice_base + reverse[row * grid_w + col] as usize;
+                    result.position_ids[packed] = [row as i64, col as i64];
+                    result.interpolation_indices[packed] = [
+                        yi[0] * TABLE_SIDE as i64 + xi[0],
+                        yi[0] * TABLE_SIDE as i64 + xi[1],
+                        yi[1] * TABLE_SIDE as i64 + xi[0],
+                        yi[1] * TABLE_SIDE as i64 + xi[1],
+                    ];
+                    result.interpolation_weights[packed] = [
+                        yw[0] * xw[0],
+                        yw[0] * xw[1],
+                        yw[1] * xw[0],
+                        yw[1] * xw[1],
+                    ];
+                    let patch =
+                        &mut result.pixel_values[packed * pixel_width..(packed + 1) * pixel_width];
+                    let even = &resized[pair * 2];
+                    let odd = &resized[pair * 2 + 1];
+                    let mut out = 0;
+                    for frame in [even, odd] {
+                        for channel in 0..3 {
+                            for y in 0..PATCH_SIZE {
+                                for x in 0..PATCH_SIZE {
+                                    let byte = frame[((row * PATCH_SIZE + y) * frame_geometry.width
+                                        + col * PATCH_SIZE
+                                        + x)
+                                        * 3
+                                        + channel];
+                                    patch[out] = normalized[channel][byte as usize];
+                                    out += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            result
+                .cu_window_seqlens
+                .extend(cu_window.into_iter().skip(1).map(|n| n + slice_base as i32));
+            result
+                .reverse_index
+                .extend(reverse.into_iter().map(|n| n + slice_base as i64));
+            result.cu_seqlens.push(result.position_ids.len() as i32);
+        }
+        Ok(result)
+    }
 }
 
-/// Window segments of one image: one per 32×32-patch cell, border cells ragged.
+/// Window segments of one input: one per 32×32-patch cell per temporal slice,
+/// border cells ragged. Each temporal slice is windowed independently.
 pub(super) fn windows(geometry: &ImageGeometry) -> Option<usize> {
-    let [1, rows, cols] = geometry.grid_thw else {
+    let [temporal, rows, cols] = geometry.grid_thw else {
         return None;
     };
+    let temporal = usize::try_from(temporal).ok()?;
     let (grid_h, grid_w) = (usize::try_from(rows).ok()?, usize::try_from(cols).ok()?);
-    if grid_h == 0 || grid_w == 0 {
+    if temporal == 0 || grid_h == 0 || grid_w == 0 {
         return None;
     }
-    grid_h
+    let per_slice = grid_h
         .div_ceil(WINDOW)
-        .checked_mul(grid_w.div_ceil(WINDOW))
+        .checked_mul(grid_w.div_ceil(WINDOW))?;
+    temporal.checked_mul(per_slice)
 }
 
-/// Window-attention segment boundaries and raster-to-packed index map for one image's patch grid.
+/// Window-attention segment boundaries and raster-to-packed index map for one
+/// input's patch grid. Each temporal slice (grid_thw[0]) is windowed
+/// independently; the boundaries accumulate across slices in packed order.
 pub(super) fn window_plan(geometry: &ImageGeometry) -> Option<(Vec<i32>, Vec<i64>)> {
-    let [1, rows, cols] = geometry.grid_thw else {
+    let [temporal, rows, cols] = geometry.grid_thw else {
         return None;
     };
     let (grid_h, grid_w) = (usize::try_from(rows).ok()?, usize::try_from(cols).ok()?);
-    if grid_h == 0 || grid_w == 0 || grid_h.checked_mul(grid_w) != Some(geometry.patches) {
+    let temporal = usize::try_from(temporal).ok()?;
+    if grid_h == 0 || grid_w == 0 || temporal == 0 {
+        return None;
+    }
+    if grid_h.checked_mul(grid_w)?.checked_mul(temporal) != Some(geometry.patches) {
         return None;
     }
     let _ = i32::try_from(geometry.patches).ok()?;
@@ -273,15 +405,18 @@ pub(super) fn window_plan(geometry: &ImageGeometry) -> Option<(Vec<i32>, Vec<i64
     cu_window_seqlens.push(0);
     let mut reverse_index = vec![0i64; geometry.patches];
     let mut packed = 0i64;
-    for window_y in 0..grid_h.div_ceil(WINDOW) {
-        for window_x in 0..grid_w.div_ceil(WINDOW) {
-            for row in window_y * WINDOW..grid_h.min((window_y + 1) * WINDOW) {
-                for col in window_x * WINDOW..grid_w.min((window_x + 1) * WINDOW) {
-                    reverse_index[row * grid_w + col] = packed;
-                    packed += 1;
+    for _slice in 0..temporal {
+        let slice_base = packed;
+        for window_y in 0..grid_h.div_ceil(WINDOW) {
+            for window_x in 0..grid_w.div_ceil(WINDOW) {
+                for row in window_y * WINDOW..grid_h.min((window_y + 1) * WINDOW) {
+                    for col in window_x * WINDOW..grid_w.min((window_x + 1) * WINDOW) {
+                        reverse_index[slice_base as usize + row * grid_w + col] = packed;
+                        packed += 1;
+                    }
                 }
+                cu_window_seqlens.push(packed as i32);
             }
-            cu_window_seqlens.push(packed as i32);
         }
     }
     Some((cu_window_seqlens, reverse_index))
@@ -293,46 +428,10 @@ pub(super) fn matches_window_plan(
     cu_window_seqlens: &[i32],
     reverse_index: &[i64],
 ) -> bool {
-    let [1, rows, cols] = geometry.grid_thw else {
+    let Some((expected_cu, expected_reverse)) = window_plan(geometry) else {
         return false;
     };
-    let (Ok(grid_h), Ok(grid_w)) = (usize::try_from(rows), usize::try_from(cols)) else {
-        return false;
-    };
-    if grid_h == 0 || grid_w == 0 || grid_h.checked_mul(grid_w) != Some(geometry.patches) {
-        return false;
-    }
-    if i32::try_from(geometry.patches).is_err() {
-        return false;
-    }
-    let Some(expected_windows) = windows(geometry).and_then(|w| w.checked_add(1)) else {
-        return false;
-    };
-    if cu_window_seqlens.len() != expected_windows
-        || reverse_index.len() != geometry.patches
-        || cu_window_seqlens[0] != 0
-    {
-        return false;
-    }
-    let mut packed = 0i64;
-    let mut window_idx = 0usize;
-    for window_y in 0..grid_h.div_ceil(WINDOW) {
-        for window_x in 0..grid_w.div_ceil(WINDOW) {
-            for row in window_y * WINDOW..grid_h.min((window_y + 1) * WINDOW) {
-                for col in window_x * WINDOW..grid_w.min((window_x + 1) * WINDOW) {
-                    if reverse_index[row * grid_w + col] != packed {
-                        return false;
-                    }
-                    packed += 1;
-                }
-            }
-            window_idx += 1;
-            if cu_window_seqlens[window_idx] != packed as i32 {
-                return false;
-            }
-        }
-    }
-    true
+    cu_window_seqlens == expected_cu && reverse_index == expected_reverse
 }
 
 /// Bilinear taps of patch `index` on an axis of `size` patches into the 32-entry table:
@@ -607,12 +706,33 @@ mod tests {
         assert!(!matches_window_plan(&geometry, &cu_window[..cu_window.len() - 1], &reverse));
         assert!(!matches_window_plan(&geometry, &cu_window, &reverse[..reverse.len() - 1]));
 
-        for bad_grid in [[2, 70, 38], [1, 0, 38], [1, -2, 38], [1, 70, -4]] {
+        for bad_grid in [[1, 0, 38], [1, -2, 38], [1, 70, -4], [0, 70, 38]] {
             let mut bad = geometry;
             bad.grid_thw = bad_grid;
             assert_eq!(windows(&bad), None);
             assert!(!matches_window_plan(&bad, &cu_window, &reverse));
         }
+
+        // A two-slice grid windows each temporal slice independently: the
+        // boundaries accumulate across slices and the reverse index repeats
+        // the slice pattern with a slice-sized base offset.
+        let mut video = geometry;
+        video.grid_thw = [2, 70, 38];
+        video.patches *= 2;
+        let (video_cu, video_reverse) = window_plan(&video).unwrap();
+        // One boundary per window per slice plus the shared leading zero.
+        assert_eq!(video_cu.len(), cu_window.len() * 2 - 1);
+        assert_eq!(video_cu[0], 0);
+        let per_slice = cu_window.last().copied().unwrap();
+        assert_eq!(video_cu[cu_window.len() - 1], per_slice);
+        assert_eq!(video_cu.last().copied().unwrap(), per_slice * 2);
+        assert_eq!(video_reverse.len(), video.patches);
+        assert_eq!(&video_reverse[..reverse.len()], &reverse[..]);
+        assert_eq!(
+            &video_reverse[reverse.len()..],
+            &reverse[..].iter().map(|n| n + reverse.len() as i64).collect::<Vec<_>>()
+        );
+        assert!(matches_window_plan(&video, &video_cu, &video_reverse));
     }
 
     #[test]

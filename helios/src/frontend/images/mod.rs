@@ -1208,14 +1208,15 @@ impl ImageProcessor {
         }
     }
 
-    /// Packs a sampled frame sequence as one video vision input. Only the Qwen
-    /// profile defines video preparation.
+    /// Packs a sampled frame sequence as one video vision input. The Qwen and
+    /// WindowedPatch profiles define video preparation.
     pub fn process_frames(&self, frames: &[RgbImage]) -> Result<ProcessedImages> {
         let images = match &self.profile {
             Profile::Qwen(profile) => profile.process_frames(frames)?,
+            Profile::WindowedPatch(profile) => profile.process_frames(frames)?,
             _ => {
                 return Err(Error::frontend(FrontendError::Input(Failure::new(
-                    "video input requires the Qwen image processor",
+                    "video input is not supported by this image processor",
                 ))))
             }
         };
@@ -1250,12 +1251,16 @@ impl ImageProcessor {
                 Error::frontend(FrontendError::Input(Failure::new("video patch count overflow")))
             })?;
         check_image_patches(self.limits, patches)?;
+        let merge = match &self.profile {
+            Profile::WindowedPatch(_) => windowed_patch::MERGE_SIZE * windowed_patch::MERGE_SIZE,
+            _ => MERGE * MERGE,
+        };
         Ok(ImageGeometry {
             height: frame.height,
             width: frame.width,
             grid_thw: [pairs as i64, frame.grid_thw[1], frame.grid_thw[2]],
             patches,
-            tokens: patches / (MERGE * MERGE),
+            tokens: patches / merge,
         })
     }
 
