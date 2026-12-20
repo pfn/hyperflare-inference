@@ -2160,7 +2160,7 @@ mod tests {
     fn windowed_patch_frontend_settings_round_trip_through_prost_reflect_and_helios() {
         use prost::Message;
 
-        for (input_image, expected_envelope) in [
+        for (input_image, expected_envelope, expected_video_token) in [
             (
                 serde_json::json!({
                     "windowed_patch": {
@@ -2169,6 +2169,7 @@ mod tests {
                         "image_std": [0.5, 0.5, 0.5],
                     }
                 }),
+                None,
                 None,
             ),
             (
@@ -2187,6 +2188,26 @@ mod tests {
                     start_token: "<|image_start|>".into(),
                     end_token: "<|image_end|>".into(),
                 }),
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "envelope": {
+                            "start_token": "<|image_start|>",
+                            "end_token": "<|image_end|>",
+                        },
+                        "video_token_id": 200091,
+                    }
+                }),
+                Some(super::super::wire::ImageEnvelopeTokens {
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                Some(200091),
             ),
         ] {
             let input = serde_json::json!({
@@ -2197,7 +2218,7 @@ mod tests {
             let parsed: super::super::wire::FrontendSettings =
                 message("FrontendSettings", &input).unwrap();
             let image_wire = parsed.image.as_ref().unwrap();
-            assert_eq!(image_wire.encode_to_vec()[0], 0x62);
+            assert_eq!(image_wire.encode_to_vec()[0], 0x6A);
             let Some(super::super::wire::image_settings::Profile::WindowedPatch(profile)) =
                 image_wire.profile.as_ref()
             else {
@@ -2205,6 +2226,7 @@ mod tests {
             };
             assert_eq!(profile.max_image_tokens, 4096);
             assert_eq!(profile.envelope, expected_envelope);
+            assert_eq!(profile.video_token_id, expected_video_token);
 
             let wire_bytes = parsed.encode_to_vec();
             let decoded =
@@ -2253,9 +2275,9 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(contract.image_preparation, Some(12));
-        assert_eq!(contract.image_layout, Some(11));
-        assert!(contract.encode_to_vec().starts_with(&[0x18, 0x0c, 0x20, 0x0b]));
+        assert_eq!(contract.image_preparation, Some(13));
+        assert_eq!(contract.image_layout, Some(12));
+        assert!(contract.encode_to_vec().starts_with(&[0x18, 0x0d, 0x20, 0x0c]));
     }
     #[test]
     fn export_rejects_unsupported_history_and_copy_proposal_settings() {
