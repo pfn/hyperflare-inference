@@ -239,7 +239,7 @@ pub(crate) fn decode_video(
 /// repeating the last kept index (the reference sampler's padding) so the
 /// final pair's midpoint is the last frame's time, then renders one
 /// `<seconds>` timestamp per temporal pair.
-fn sampled_video(frames: Vec<RgbImage>, mut indices: Vec<f64>) -> Result<DecodedVideo> {
+fn sampled_video(mut frames: Vec<RgbImage>, mut indices: Vec<f64>) -> Result<DecodedVideo> {
     if frames.is_empty() {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
             "video contains no decodable frames",
@@ -248,6 +248,11 @@ fn sampled_video(frames: Vec<RgbImage>, mut indices: Vec<f64>) -> Result<Decoded
     if indices.len() % 2 == 1 {
         let last = *indices.last().expect("non-empty frame sequence");
         indices.push(last);
+        // Pad the frames to the same even count: pair indexing, prompt-time
+        // chunk frame ranges, and pack-time pairing all assume
+        // frames.len() == 2 x pair count.
+        let last_frame = frames.last().expect("non-empty frame sequence").clone();
+        frames.push(last_frame);
     }
     let mut pair_times = Vec::with_capacity(indices.len() / 2);
     let mut pair_start_times = Vec::with_capacity(indices.len() / 2);
@@ -265,6 +270,22 @@ fn sampled_video(frames: Vec<RgbImage>, mut indices: Vec<f64>) -> Result<Decoded
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_video_pads_odd_frame_counts_to_pair_the_last_frame() {
+        let frames: Vec<RgbImage> = (0..5)
+            .map(|seed| RgbImage::new(4, 4, vec![seed * 10 + 1; 4 * 4 * 3]).unwrap())
+            .collect();
+        let video = sampled_video(frames, vec![0.0, 0.5, 1.0, 1.5, 2.0]).unwrap();
+        assert_eq!(video.frames.len(), 6);
+        assert_eq!(video.pair_times.len(), 3);
+        assert_eq!(video.pair_start_times.len(), 3);
+        // The final pair repeats the last kept frame, and its timestamps
+        // reflect that: midpoint and start are the last frame's time.
+        assert_eq!(video.frames[4].pixels(), video.frames[5].pixels());
+        assert_eq!(video.pair_times[2], 2.0);
+        assert_eq!(video.pair_start_times[2], 2.0);
+    }
 
     /// Encodes a short clip with NVENC, then runs the full decode-and-sample
     /// path. Skips without a GPU, without the driver libraries, or in harness
