@@ -1937,6 +1937,7 @@ mod tests {
                 Some(&ok_proc),
                 &text_prompt,
                 &[],
+                &[],
                 ok_model.contract.frontend.image_tokens.as_ref(),
             )
             .is_ok()
@@ -1948,6 +1949,7 @@ mod tests {
                 &frontend,
                 Some(&ok_proc),
                 &with_placeholder,
+                &[],
                 &[],
                 ok_model.contract.frontend.image_tokens.as_ref(),
             )

@@ -51,7 +51,10 @@ pub fn prepare_image_inputs(
         return Err("prompt contains an input token outside the prepared frontend contract".into());
     }
     if !videos.is_empty()
-        && !matches!(config.contract.frontend.image_layout, Some(ImageLayoutKind::Qwen))
+        && !matches!(
+            config.contract.frontend.image_layout,
+            Some(ImageLayoutKind::Qwen) | Some(ImageLayoutKind::Windowed)
+        )
     {
         return Err("prepared input contract does not support video inputs".into());
     }
@@ -101,6 +104,7 @@ pub fn prepare_image_inputs(
                 processor,
                 rendered,
                 &images,
+                &video_expansions,
                 config.contract.frontend.image_tokens.as_ref(),
             )?
         }
@@ -619,6 +623,8 @@ mod tests {
         let mut tokenizer = tokenizers::Tokenizer::new(model);
         tokenizer.add_special_tokens([
             "<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>",
+            "<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>",
+            "<|vid_start|>", "<|vid_frame_separator|>", "<|vid_end|>",
             "<｜deepseek_image｜>", "<|media_pad|>", "<|media_begin|>", "<|media_content|>",
             "<|media_end|>", "<im_patch>", "<patch_start>", "<patch_end>", "<patch_newline>",
             "<im_start>", "<im_end>", "<image>", "<img>", "</img>",
@@ -1721,6 +1727,151 @@ mod tests {
         assert_eq!(prepared.conditioning.len(), 1);
         assert_eq!(prepared.conditioning[0].identity, identity);
         assert_eq!(prepared.conditioning[0].position, base0 as u64);
+    }
+
+    #[test]
+    fn windowed_video_expands_into_muse_form() {
+        use crate::frontend::images::video::VideoInput;
+        use crate::frontend::images::{
+            ImageEnvelopeTokens, ImageLimits, ImageSettings, WindowedPatchImageSettings,
+        };
+        use crate::model::contract::{ImagePreparationKind, ImageTokenLayout};
+        use std::sync::Arc;
+
+        let frontend = image_frontend();
+        let token = |text: &str| frontend.encode(text, false).unwrap()[0];
+        let settings = ImageSettings::WindowedPatch(WindowedPatchImageSettings {
+            max_image_tokens: 4096,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            envelope: Some(ImageEnvelopeTokens {
+                start_token: "<|image_start|>".into(),
+                end_token: "<|image_end|>".into(),
+            }),
+            video_token_id: Some(token("<|video|>")),
+        });
+        // 64x64 frames resize to 84x84: one 6x6 patch grid per frame, so each
+        // temporal pair renders S = 3x3 = 9 merged video tokens.
+        let frames: Vec<RgbImage> = (0..4)
+            .map(|seed| RgbImage::new(64, 64, vec![seed * 60 + 10; 64 * 64 * 3]).unwrap())
+            .collect();
+        let processor = ImageProcessor::load(
+            settings,
+            ImageLimits {
+                max_patches_per_image: 72,
+                max_total_patches: 8192 * 4,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let geometry = processor.video_geometry(2, 64, 64).unwrap();
+        assert_eq!(geometry.grid_thw, [2, 6, 6]);
+        assert_eq!(geometry.tokens, 18);
+        let segment_tokens = geometry.tokens / geometry.grid_thw[0] as usize;
+        let identity = processor.semantic_video_identity(&frames);
+        let mut config = super::super::tests::config();
+        config.limits.max_sequence_tokens = 8192;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1005;
+        // validate_prompt_data gates feature-bearing tokens on the contract's
+        // video token; production populates it from the processor at load.
+        config.video_feature_token = Some(token("<|video|>"));
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: geometry.tokens,
+            max_images: 1,
+            patches_per_feature: 4,
+            patch_capacities: vec![geometry.patches],
+            patch_features: 0,
+        };
+        let syntax = &mut config.contract.frontend;
+        syntax.image_layout = Some(ImageLayoutKind::Windowed);
+        syntax.image_preparation = Some(ImagePreparationKind::WindowedPatch);
+        syntax.position_dimensions = 0;
+        syntax.rejected_tokens.clear();
+        syntax.image_tokens = Some(ImageTokenLayout {
+            feature_token: token("<|patch|>"),
+            span: None,
+        });
+        let text = "a<|video|>b";
+        let rendered = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: frontend.encode(text, false).unwrap(),
+            text: text.into(),
+            image_sources: vec![],
+            video_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let videos = vec![VideoInput {
+            description: crate::frontend::images::ImageDescription {
+                identity,
+                width: 64,
+                height: 64,
+                geometry,
+            },
+            frames: Arc::new(frames),
+            pair_times: vec![0.2, 0.6],
+            pair_start_times: vec![0.0, 0.4],
+        }];
+        let prepared =
+            prepare_image_inputs(&config, &frontend, Some(&processor), &rendered, vec![], videos)
+                .unwrap();
+        assert_eq!(prepared.conditioned_inputs.len(), 1);
+        assert_eq!(prepared.conditioned_inputs[0].geometry, geometry);
+        assert_eq!(prepared.conditioned_inputs[0].feature_range, 0..geometry.tokens);
+
+        // The expansion replaces the template's bare <|video|> with the
+        // reference Muse form: vid_start, per pair its first-frame timestamp
+        // and merged video tokens, frame separators between pairs, vid_end.
+        let (vs, sep, ve, vt) = (
+            token("<|vid_start|>"),
+            token("<|vid_frame_separator|>"),
+            token("<|vid_end|>"),
+            token("<|video|>"),
+        );
+        let prefixes: Vec<Vec<u32>> = ["Time: 0.0s", "Time: 0.4s"]
+            .iter()
+            .map(|t| frontend.encode(t, false).unwrap())
+            .collect();
+        let mut expected = vec![token("a"), vs];
+        for (group, prefix) in prefixes.iter().enumerate() {
+            expected.extend_from_slice(prefix);
+            expected.extend(std::iter::repeat_n(vt, segment_tokens));
+            if group + 1 < prefixes.len() {
+                expected.push(sep);
+            }
+        }
+        expected.push(ve);
+        expected.push(token("b"));
+        assert_eq!(prepared.tokens, expected);
+
+        // Feature indices run across both pairs in stream order; the markers,
+        // timestamps, and separators carry none.
+        let feature_positions: Vec<usize> = prepared
+            .data
+            .vision_token_indices
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| **index >= 0)
+            .map(|(position, _)| position)
+            .collect();
+        assert_eq!(feature_positions.len(), geometry.tokens);
+        for (feature, position) in feature_positions.iter().enumerate() {
+            assert_eq!(prepared.data.vision_token_indices[*position], feature as i32);
+        }
+        assert!(prepared.data.spans.is_empty());
+
+        // One conditioning event for the whole clip, at its first video token.
+        assert_eq!(prepared.conditioning.len(), 1);
+        assert_eq!(prepared.conditioning[0].identity, identity);
+        let first_video = 2 + prefixes[0].len(); // a, vid_start, prefix...
+        assert_eq!(prepared.conditioning[0].position, first_video as u64);
+
+        // The placeholder maps to the whole inserted run.
+        assert_eq!(prepared.token_expansions, vec![(1, expected.len() - 3)]);
     }
 
     #[test]

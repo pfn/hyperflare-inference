@@ -698,6 +698,7 @@ mod tests {
             Some(&processor),
             &rendered,
             &[image],
+            &[],
             Some(&image_tokens),
         )
         .unwrap();

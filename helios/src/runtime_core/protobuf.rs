@@ -1235,11 +1235,12 @@ mod tests {
 
     #[test]
     fn serialized_windowed_patch_image_settings_and_preparation_kind_round_trip_on_wire() {
-        // WindowedPatch image settings occupy ImageSettings oneof field 12 (tag 0x62), while
-        // WINDOWED_PATCH_IMAGE_PREPARATION (field 3, tag 0x18) encodes as enum value 12 and
-        // WINDOWED_IMAGE_LAYOUT (field 4, tag 0x20) encodes as enum value 11 in FrontendContract.
-        for (envelope, expected_json) in [
+        // WindowedPatch image settings occupy ImageSettings oneof field 13 (tag 0x6A), while
+        // WINDOWED_PATCH_IMAGE_PREPARATION (field 3, tag 0x18) encodes as enum value 13 and
+        // WINDOWED_IMAGE_LAYOUT (field 4, tag 0x20) encodes as enum value 12 in FrontendContract.
+        for (envelope, video_token, expected_json) in [
             (
+                None,
                 None,
                 serde_json::json!({
                     "windowed_patch": {
@@ -1254,6 +1255,7 @@ mod tests {
                     start_token: "<|image_start|>".into(),
                     end_token: "<|image_end|>".into(),
                 }),
+                None,
                 serde_json::json!({
                     "windowed_patch": {
                         "max_image_tokens": 4096,
@@ -1266,13 +1268,32 @@ mod tests {
                     }
                 }),
             ),
+            (
+                Some(wire::ImageEnvelopeTokens {
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                Some(200091),
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "envelope": {
+                            "start_token": "<|image_start|>",
+                            "end_token": "<|image_end|>",
+                        },
+                        "video_token_id": 200091,
+                    }
+                }),
+            ),
         ] {
             let profile = wire::WindowedPatchImageSettings {
                 max_image_tokens: 4096,
                 image_mean: vec![0.5; 3],
                 image_std: vec![0.5; 3],
                 envelope,
-                video_token_id: None,
+                video_token_id: video_token,
             };
             let image_settings = wire::ImageSettings {
                 profile: Some(wire::image_settings::Profile::WindowedPatch(profile)),

@@ -3,14 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Expand image envelopes and attach linear feature indices to image tokens.
+//! Expand image envelopes and video placeholders, attaching linear feature
+//! indices to image and video tokens.
 
 use crate::{
     Result,
     cache::ConditioningEvent,
     frontend::{
         Frontend, RenderedPrompt,
-        images::{ImageDescription, ImageProcessor, patch_merge::ResolvedEnvelope},
+        images::{
+            ExpansionInput, ImageDescription, ImageProcessor, VideoExpansion,
+            patch_merge::ResolvedEnvelope,
+        },
     },
     model::{PreparedInput, PromptData, contract::ImageTokenLayout},
 };
@@ -60,19 +64,60 @@ pub(crate) fn resolve_layout_envelope(
         })
         .transpose()
 }
+/// The layout's video markers, each one atomic token. Only required when
+/// videos are present: image-only prompts must not depend on video markers.
+fn video_markers(frontend: &Frontend) -> Result<(u32, u32, u32)> {
+    let marker = |text: &str| -> Result<u32> {
+        let mut tokens = frontend.encode(text, false)?;
+        if tokens.len() != 1 {
+            return Err("video marker must encode as one atomic token".into());
+        }
+        Ok(tokens.pop().expect("length was checked"))
+    };
+    Ok((
+        marker("<|vid_start|>")?,
+        marker("<|vid_frame_separator|>")?,
+        marker("<|vid_end|>")?,
+    ))
+}
+
+/// Per-video expansion shape: the merged token count per temporal pair, and
+/// the tokens one placeholder expands into (vid markers, per-pair first-frame
+/// prefixes, pair tokens, and the separators between pairs).
+fn video_expansion_shape(video: &VideoExpansion) -> Result<(usize, usize)> {
+    let pairs = video.geometry.grid_thw[0] as usize;
+    if pairs == 0 || video.geometry.tokens == 0 || video.geometry.tokens % pairs != 0 {
+        return Err("processed video geometry has no per-pair features".into());
+    }
+    if video.group_prefixes.len() != pairs {
+        return Err("video group prefixes do not match its temporal pairs".into());
+    }
+    let segment_tokens = video.geometry.tokens / pairs;
+    let inserted = 2 + video.group_prefixes.iter().map(|prefix| prefix.len()).sum::<usize>()
+        + segment_tokens * pairs
+        + pairs
+        - 1;
+    Ok((segment_tokens, inserted))
+}
+
 pub(crate) fn prepare_input(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
     rendered: &RenderedPrompt,
     images: &[ImageDescription],
+    videos: &[VideoExpansion],
     image_tokens: Option<&ImageTokenLayout>,
 ) -> Result<PreparedInput> {
     let resolved = resolve_layout_envelope(frontend, processor, image_tokens)?;
-    if images.is_empty() {
-        if let Some((envelope, _)) = resolved
-            && rendered.token_ids.contains(&envelope.image_id)
-        {
-            return Err("image placeholder count does not match input images".into());
+    if images.is_empty() && videos.is_empty() {
+        let stray_placeholder = resolved
+            .as_ref()
+            .is_some_and(|(envelope, _)| rendered.token_ids.contains(&envelope.image_id))
+            || processor
+                .and_then(ImageProcessor::video_feature_token)
+                .is_some_and(|token| rendered.token_ids.contains(&token));
+        if stray_placeholder {
+            return Err("image/video placeholders require matching supported image inputs".into());
         }
         return Ok(PreparedInput {
             tokens: rendered.token_ids.clone(),
@@ -88,55 +133,133 @@ pub(crate) fn prepare_input(
     }
     let processor = processor.ok_or("image processing is unavailable")?;
     let (envelope, atomic_spans) = resolved.expect("some processor yields resolved envelope");
-    let processed = processor.describe_inputs(images)?;
-    let placeholders = rendered
+    let processed = if images.is_empty() {
+        crate::frontend::images::ProcessedImages::default()
+    } else {
+        processor.describe_inputs(images)?
+    };
+    // The video placeholder is the profile's declared video token; its
+    // expansion uses the layout's vid markers, not the image envelope.
+    let video_token = if videos.is_empty() {
+        None
+    } else {
+        let token = processor
+            .video_feature_token()
+            .ok_or("video inputs require a declared video feature token")?;
+        if token == envelope.image_id {
+            return Err("video placeholder token must differ from the image feature token".into());
+        }
+        Some(token)
+    };
+    let image_placeholders = rendered
         .token_ids
         .iter()
         .filter(|id| **id == envelope.image_id)
         .count();
-    if placeholders != images.len() {
-        return Err("image placeholder count does not match input images".into());
+    let video_placeholders = video_token
+        .map(|token| rendered.token_ids.iter().filter(|id| **id == token).count())
+        .unwrap_or(0);
+    if image_placeholders != images.len() || video_placeholders != videos.len() {
+        return Err("image/video placeholder count does not match input images".into());
     }
-    let extra: usize = processed.geometry.iter().map(|g| g.tokens + 1).sum();
+    if videos.is_empty()
+        && processor
+            .video_feature_token()
+            .is_some_and(|token| rendered.token_ids.contains(&token))
+    {
+        return Err("image/video placeholders require matching supported image inputs".into());
+    }
+    let video_shapes = videos
+        .iter()
+        .map(video_expansion_shape)
+        .collect::<Result<Vec<(usize, usize)>>>()?;
+    let (vid_start, vid_separator, vid_end) = if videos.is_empty() {
+        (0, 0, 0)
+    } else {
+        video_markers(frontend)?
+    };
+    let extra: usize = processed.geometry.iter().map(|g| g.tokens + 2).sum::<usize>()
+        + video_shapes.iter().map(|(_, inserted)| inserted).sum::<usize>();
     let total = rendered.token_ids.len() + extra;
     let mut tokens = Vec::with_capacity(total);
     let mut indices = Vec::with_capacity(total);
-    let mut conditioning = Vec::with_capacity(images.len());
-    let mut token_expansions = Vec::with_capacity(images.len());
+    let mut conditioning = Vec::with_capacity(images.len() + videos.len());
+    let mut token_expansions = Vec::with_capacity(images.len() + videos.len());
+    let mut expansion_inputs = Vec::with_capacity(images.len() + videos.len());
     let mut spans = Vec::with_capacity(if atomic_spans { images.len() } else { 0 });
     let mut image = 0usize;
+    let mut video = 0usize;
     let mut feature = 0i32;
     for (source_index, &id) in rendered.token_ids.iter().enumerate() {
-        if id != envelope.image_id {
-            tokens.push(id);
+        if id == envelope.image_id {
+            let count = processed.geometry[image].tokens;
+            if count == 0 {
+                return Err("processed image has no prompt features".into());
+            }
+            let start_pos = tokens.len();
+            tokens.push(envelope.start_id);
             indices.push(-1);
+            tokens.extend(std::iter::repeat_n(envelope.image_id, count));
+            indices.extend(feature..feature + count as i32);
+            tokens.push(envelope.end_id);
+            indices.push(-1);
+            if atomic_spans {
+                spans.push(start_pos..start_pos + count + 2);
+            }
+            conditioning.push(ConditioningEvent {
+                position: (if atomic_spans { start_pos } else { start_pos + 1 }) as u64,
+                identity: images[image].identity,
+            });
+            token_expansions.push((source_index, count + 1));
+            expansion_inputs.push(ExpansionInput::Image(image));
+            feature += count as i32;
+            image += 1;
             continue;
         }
-        let count = processed.geometry[image].tokens;
-        if count == 0 {
-            return Err("processed image has no prompt features".into());
+        if Some(id) == video_token {
+            let video_expansion = videos
+                .get(video)
+                .ok_or("video placeholders exceed prepared videos")?;
+            let (segment_tokens, inserted) = video_shapes[video];
+            let pairs = video_expansion.geometry.grid_thw[0] as usize;
+            // Muse form: vid_start, then per pair its first-frame timestamp and
+            // the pair's merged video tokens, separators between pairs, vid_end.
+            tokens.push(vid_start);
+            indices.push(-1);
+            let mut event_position = tokens.len();
+            for (group, prefix) in video_expansion.group_prefixes.iter().enumerate() {
+                if group == 0 {
+                    event_position = tokens.len() + prefix.len();
+                }
+                tokens.extend(prefix.iter().copied());
+                indices.extend(std::iter::repeat_n(-1, prefix.len()));
+                tokens.extend(std::iter::repeat_n(id, segment_tokens));
+                indices.extend(feature..feature + segment_tokens as i32);
+                feature += segment_tokens as i32;
+                if group + 1 < pairs {
+                    tokens.push(vid_separator);
+                    indices.push(-1);
+                }
+            }
+            tokens.push(vid_end);
+            indices.push(-1);
+            // One event for the whole clip, at its first video token: every
+            // pair's features derive from the same decoded video.
+            conditioning.push(ConditioningEvent {
+                position: event_position as u64,
+                identity: video_expansion.identity,
+            });
+            token_expansions.push((source_index, inserted - 1));
+            expansion_inputs.push(ExpansionInput::Video(video));
+            video += 1;
+            continue;
         }
-        let start_pos = tokens.len();
-        tokens.push(envelope.start_id);
+        tokens.push(id);
         indices.push(-1);
-        tokens.extend(std::iter::repeat_n(envelope.image_id, count));
-        indices.extend(feature..feature + count as i32);
-        tokens.push(envelope.end_id);
-        indices.push(-1);
-        if atomic_spans {
-            spans.push(start_pos..start_pos + count + 2);
-        }
-        conditioning.push(ConditioningEvent {
-            position: (if atomic_spans { start_pos } else { start_pos + 1 }) as u64,
-            identity: images[image].identity,
-        });
-        token_expansions.push((source_index, count + 1));
-        feature += count as i32;
-        image += 1;
     }
     Ok(PreparedInput {
         token_expansions,
-        expansion_inputs: vec![],
+        expansion_inputs,
         tokens,
         data: PromptData {
             vision_token_indices: indices,
@@ -209,7 +332,7 @@ mod tests {
             RgbImage::new(672, 672, vec![255; 672 * 672 * 3]).unwrap(),
         ];
         let images = images.iter().map(|image| processor.describe_image(image).unwrap()).collect::<Vec<_>>();
-        let prepared = prepare_input(&frontend, Some(&processor), &rendered, &images, None).unwrap();
+        let prepared = prepare_input(&frontend, Some(&processor), &rendered, &images, &[], None).unwrap();
         assert_eq!(
             prepared.tokens.iter().filter(|id| **id == 200025).count(),
             580
@@ -233,7 +356,7 @@ mod tests {
             assert_eq!(prepared.tokens[p + count], end);
             assert!(prepared.tokens[p..p + count].iter().all(|id| *id == 200025));
         }
-        assert!(prepare_input(&frontend, Some(&processor), &rendered, &[], None).is_err());
+        assert!(prepare_input(&frontend, Some(&processor), &rendered, &[], &[], None).is_err());
     }
 
     fn test_frontend() -> Frontend {
@@ -329,7 +452,7 @@ mod tests {
             video_sources: vec![],
             image_checkpoint_hints: vec![],
         };
-        let empty = prepare_input(&frontend, Some(&processor), &text_only, &[], Some(&layout)).unwrap();
+        let empty = prepare_input(&frontend, Some(&processor), &text_only, &[], &[], Some(&layout)).unwrap();
         assert_eq!(empty.tokens, text_only.token_ids);
         assert!(empty.data.spans.is_empty());
 
@@ -342,14 +465,14 @@ mod tests {
             video_sources: vec![],
             image_checkpoint_hints: vec![],
         };
-        assert!(prepare_input(&frontend, Some(&processor), &with_placeholder, &[], Some(&layout)).is_err());
+        assert!(prepare_input(&frontend, Some(&processor), &with_placeholder, &[], &[], Some(&layout)).is_err());
 
         // One 56x28 image -> 2 tokens -> [start, image, image, end] with atomic span 1..5.
         let desc = processor
             .describe_image(&RgbImage::new(56, 28, vec![0; 56 * 28 * 3]).unwrap())
             .unwrap();
         let prepared =
-            prepare_input(&frontend, Some(&processor), &with_placeholder, &[desc], Some(&layout)).unwrap();
+            prepare_input(&frontend, Some(&processor), &with_placeholder, &[desc], &[], Some(&layout)).unwrap();
         assert_eq!(
             prepared.tokens,
             vec![b'a' as u32, start_id, image_id, image_id, end_id, b'b' as u32]
@@ -425,7 +548,7 @@ mod tests {
             .unwrap();
         assert_eq!(desc.geometry.tokens, 4096);
         let prepared =
-            prepare_input(&frontend, Some(&processor), &rendered, &[desc], Some(&layout)).unwrap();
+            prepare_input(&frontend, Some(&processor), &rendered, &[desc], &[], Some(&layout)).unwrap();
         assert_eq!(prepared.tokens.len(), 4098);
         assert_eq!(prepared.tokens[0], start_id);
         assert_eq!(prepared.tokens[4097], end_id);
