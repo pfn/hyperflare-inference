@@ -327,6 +327,8 @@ mod frame_tests {
         ];
         let processed = processor().process_frames(&frames).expect("pack");
         assert_eq!(processed.geometry[0].grid_thw[0], 2);
+        // Both pairs share one vision sequence; cu_window_seqlens separates slices.
+        assert_eq!(processed.cu_seqlens, vec![0, 32]);
         // Pair 1 repeats frame 70 in both temporal slots of patch (0, 0).
         let base = 16 * 1536;
         assert_eq!(

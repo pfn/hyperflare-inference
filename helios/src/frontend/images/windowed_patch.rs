@@ -363,8 +363,10 @@ impl Processor {
             result
                 .reverse_index
                 .extend(reverse.into_iter().map(|n| n + slice_base as i64));
-            result.cu_seqlens.push(result.position_ids.len() as i32);
         }
+        // The clip packs as one vision sequence; the temporal slices are
+        // separated by cu_window_seqlens, not by sequence boundaries.
+        result.cu_seqlens.push(result.position_ids.len() as i32);
         Ok(result)
     }
 }
@@ -764,6 +766,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn multi_pair_video_packing_matches_its_own_window_plan() {
+        // The served-core E2E shape: 640x360 frames resize to a 46x26 patch
+        // grid; 16 frames sample to 8 temporal pairs. The conditioned-input
+        // path re-derives the plan from the video geometry, so process_frames
+        // output must satisfy matches_window_plan for temporal > 1.
+        let processor = processor();
+        let frames: Vec<RgbImage> = (0..16)
+            .map(|seed| RgbImage::new(640, 360, vec![seed * 15 + 5; 640 * 360 * 3]).unwrap())
+            .collect();
+        let processed = processor.process_frames(&frames).unwrap();
+        let geometry = &processed.geometry[0];
+        assert_eq!(geometry.grid_thw, [8, 26, 46]);
+        assert_eq!(processed.cu_seqlens, vec![0, geometry.patches as i32]);
+        assert!(matches_window_plan(
+            geometry,
+            &processed.cu_window_seqlens,
+            &processed.reverse_index,
+        ));
     }
 
     #[test]

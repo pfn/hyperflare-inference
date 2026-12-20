@@ -721,8 +721,13 @@ fn windowed(
     let start_i32 = i32::try_from(start).map_err(|_| "vision patch extent exceeds int32")?;
     let end_i32 = i32::try_from(end).map_err(|_| "vision patch extent exceeds int32")?;
     let [t, h, w] = geometry.grid_thw;
-    if t != 1 || h <= 0 || w <= 0 || h % 2 != 0 || w % 2 != 0
-        || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
+    // One image is t = 1; a video clip packs as one input with t = its pair
+    // count. Either way the patch grid is t·h·w with even h and w.
+    if t == 0 || h <= 0 || w <= 0 || h % 2 != 0 || w % 2 != 0
+        || (t as usize)
+            .checked_mul(h as usize)
+            .and_then(|t_h| t_h.checked_mul(w as usize))
+            != Some(geometry.patches)
         || geometry.tokens != geometry.patches / 4 || config.contract.vision.patches_per_feature != 4
         || geometry.patches > graph_capacity
         || handle.slot as usize >= config.limits.max_active || handle.generation == 0 || handle.generation > i64::MAX as u64 {

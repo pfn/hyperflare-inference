@@ -25,7 +25,9 @@ class PrefillVisionInputs:
 class VisionState:
     def __init__(self, inputs, prefill, requests, *, image_token=None, features, hidden, image_slots=None):
         self.inputs, self.prefill, self.requests = inputs, prefill, requests
-        self.image_token = image_token
+        # Feature-bearing tokens must be declared vision placeholders; video
+        # inputs carry their own placeholder token alongside the image one.
+        self.image_tokens = (image_token,) if type(image_token) is int else tuple(image_token or ())
         device = inputs.token_ids.device
         from .capacity import image_capacity
 
@@ -42,8 +44,11 @@ class VisionState:
         live = torch.arange(tokens.numel(), device=tokens.device) < lengths[0]
         visual = index >= 0
         valid = (index == -1) | (visual & (index < self.count[slot]) & (index < self.arena.shape[1]))
-        if self.image_token is not None:
-            valid &= ~visual | (tokens == self.image_token)
+        if self.image_tokens:
+            matches = tokens == self.image_tokens[0]
+            for token in self.image_tokens[1:]:
+                matches |= tokens == token
+            valid &= ~visual | matches
         valid &= ~visual | (self.generation[slot] == b.row_generations[0])
         valid &= ~visual | ((self.feature_slot >= 0) & (self.feature_slot < self.arena.shape[0]))
         return (~live | valid).all()
