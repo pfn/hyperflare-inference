@@ -1260,6 +1260,50 @@ impl ImageProcessor {
         })
     }
 
+    /// Rescales video frames in place so one temporal pair costs at most
+    /// `max_tokens_per_pair` merged tokens under this profile's geometry,
+    /// trading frame resolution for duration. A no-op when the frames already
+    /// fit. Returns the per-pair token cost after scaling.
+    pub(crate) fn scale_video_frames(
+        &self,
+        frames: &mut [RgbImage],
+        max_tokens_per_pair: usize,
+    ) -> Result<usize> {
+        let Some(first) = frames.first() else {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video frame sequence is empty",
+            ))));
+        };
+        let full = self.geometry(first.width(), first.height())?;
+        if full.tokens <= max_tokens_per_pair {
+            return Ok(full.tokens);
+        }
+        let rows = full.grid_thw[1] as usize;
+        let cols = full.grid_thw[2] as usize;
+        // Pixel extents are exact grid × patch-size products in every video
+        // profile, so resizing to a scaled grid's extents reproduces that grid
+        // exactly instead of letting the profile pick a neighboring one.
+        let unit_h = full.height / rows;
+        let unit_w = full.width / cols;
+        let merge = match &self.profile {
+            Profile::WindowedPatch(_) => windowed_patch::MERGE_SIZE,
+            _ => MERGE,
+        };
+        let scale = (max_tokens_per_pair as f64 / full.tokens as f64).sqrt();
+        let scaled_rows = ((rows as f64 * scale) as usize / merge * merge).max(merge);
+        let scaled_cols = ((cols as f64 * scale) as usize / merge * merge).max(merge);
+        let (width, height) = (scaled_cols * unit_w, scaled_rows * unit_h);
+        for frame in frames.iter_mut() {
+            let pixels = resize::lanczos(frame, width, height);
+            *frame = RgbImage::new(width, height, pixels).map_err(|_| {
+                Error::frontend(FrontendError::Input(Failure::new(
+                    "video frame resize produced the wrong pixel count",
+                )))
+            })?;
+        }
+        Ok(self.geometry(width, height)?.tokens)
+    }
+
     pub fn expand_prompt(
         &self,
         frontend: &Frontend,

@@ -656,7 +656,7 @@ mod tests {
         // One image fits the smaller of one graph's patches and the live feature window.
         assert_eq!(vision["flare"]["max_image_tokens_per_image"], 256);
         assert_eq!(vision["flare"]["max_image_pixels"], 64 * 1024 * 1024);
-        assert_eq!(vision["flare"]["max_image_bytes"], 32 * 1024 * 1024);
+        assert_eq!(vision["flare"]["max_image_bytes"], 128 * 1024 * 1024);
     }
 
     #[test]

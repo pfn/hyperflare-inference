@@ -790,6 +790,49 @@ mod tests {
     }
 
     #[test]
+    fn scale_video_frames_downscales_to_a_pair_token_target() {
+        let processor = processor();
+        // 640x360 frames pack 299 tokens per temporal pair at full resolution.
+        let frames: Vec<RgbImage> = (0..16)
+            .map(|seed| RgbImage::new(640, 360, vec![seed * 15 + 5; 640 * 360 * 3]).unwrap())
+            .collect();
+        let full = processor.geometry(640, 360).unwrap();
+        assert_eq!(full.tokens, 299);
+
+        // Target below full resolution: frames shrink to a grid whose pair
+        // cost fits, and the profile re-derives exactly that grid.
+        let mut scaled = frames.clone();
+        let tokens = processor.scale_video_frames(&mut scaled, 200).unwrap();
+        assert!(tokens <= 200);
+        assert!(scaled[0].width() < 640 && scaled[0].height() < 360);
+        for frame in &scaled[1..] {
+            assert_eq!(
+                (frame.width(), frame.height()),
+                (scaled[0].width(), scaled[0].height())
+            );
+        }
+        let geometry = processor
+            .geometry(scaled[0].width(), scaled[0].height())
+            .unwrap();
+        assert_eq!(geometry.tokens, tokens);
+        // The scaled frames pack with the per-pair geometry admission recorded.
+        let processed = processor.process_frames(&scaled).unwrap();
+        assert_eq!(
+            processed.geometry[0].grid_thw,
+            [8, geometry.grid_thw[1], geometry.grid_thw[2]]
+        );
+        assert_eq!(processed.geometry[0].tokens, 8 * tokens);
+
+        // A target at or above full resolution is a no-op.
+        let mut kept = frames.clone();
+        assert_eq!(
+            processor.scale_video_frames(&mut kept, full.tokens).unwrap(),
+            full.tokens
+        );
+        assert_eq!((kept[0].width(), kept[0].height()), (640, 360));
+    }
+
+    #[test]
     fn window_order_and_reverse_index_follow_transformers_on_a_ragged_grid() {
         let processor = processor();
         // 532×980 px → 38×70 patches: windows of 32×32, 32×6, 6×32 and 6×6 patches.

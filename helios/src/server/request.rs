@@ -1613,8 +1613,9 @@ fn describe_images(
 
 /// Describes a request's videos as sampled-frame vision inputs. Each clip is
 /// sampled in full and bounded by the model's per-request feature budget;
-/// prompt-time chunking splits it across vision inputs when one input cannot
-/// hold every temporal pair.
+/// clips longer than the budget supports at full resolution downscale their
+/// frames so the whole duration fits, and prompt-time chunking splits every
+/// clip across vision inputs when one input cannot hold all its temporal pairs.
 fn describe_videos(
     sources: &[String],
     processor: Option<&ImageProcessor>,
@@ -1691,44 +1692,50 @@ fn describe_videos(
                 "video frames exceed the model's per-request vision budget",
             ));
         }
-        // The request-level feature budget bounds duration — not the per-input
-        // patch cap, which prompt-time chunking works around. Reject
-        // over-budget videos instead of silently decoding a prefix: the model
-        // would otherwise answer from partial content with no signal.
-        let max_pairs = features_per_request / tokens_per_pair;
-        let estimated_pairs = (track.duration_us / 500_000 + 1) as usize;
-        if estimated_pairs > max_pairs {
+        let decoded = decode_video(&track, track.samples.len())
+            .map_err(|error| error.admission_context(AdmissionError::Video))?;
+        let mut frames = decoded.frames;
+        let pairs = frames.len().div_ceil(2);
+        if pairs > features_per_request {
             return Err(Error::admission(
                 AdmissionError::Video,
                 format!(
-                    "video needs about {estimated_pairs} temporal pairs ({} s); the model's vision budget supports {max_pairs} ({}) at this resolution",
-                    estimated_pairs / 2,
-                    max_pairs / 2,
+                    "video needs {pairs} temporal pairs ({} s); the model's vision budget supports at most {features_per_request} pairs even at minimum resolution",
+                    pairs / 2,
                 ),
             ));
         }
-        let decoded = decode_video(&track, track.samples.len())
-            .map_err(|error| error.admission_context(AdmissionError::Video))?;
-        let pairs = decoded.frames.len().div_ceil(2);
-        if pairs > max_pairs {
-            return Err(Error::admission(
-                AdmissionError::Video,
-                format!(
-                    "video needs {pairs} temporal pairs ({} s); the model's vision budget supports {max_pairs} ({}) at this resolution",
-                    pairs / 2,
-                    max_pairs / 2,
-                ),
-            ));
+        // The request-level feature budget bounds duration — not the per-input
+        // patch cap, which prompt-time chunking works around. When the whole
+        // clip cannot fit at full resolution, downscale the frames so pairs ×
+        // tokens-per-pair stays inside the budget: the clip keeps its full
+        // duration instead of being rejected or answered from a silent prefix.
+        if pairs * tokens_per_pair > features_per_request {
+            processor
+                .scale_video_frames(&mut frames, features_per_request / pairs)
+                .map_err(|error| error.admission_context(AdmissionError::Video))?;
         }
         // Geometry comes from the decoded frames: the display crop, not the
         // coded track extents, is what the patch packing consumes.
-        let first = decoded
-            .frames
+        let first = frames
             .first()
             .expect("decode_video returns at least one frame");
         let geometry = processor
             .video_geometry(pairs, first.width(), first.height())
             .map_err(|error| error.admission_context(AdmissionError::Video))?;
+        // Guard the scaling contract: a profile whose minimum pixel floor
+        // refuses to shrink this far must fail admission, not overflow the
+        // feature budget at serving time.
+        if geometry.tokens > features_per_request {
+            return Err(Error::admission(
+                AdmissionError::Video,
+                format!(
+                    "video needs {pairs} temporal pairs ({} s) but its frames cannot scale below {} tokens per pair; the model's vision budget supports {features_per_request} tokens",
+                    pairs / 2,
+                    geometry.tokens / pairs,
+                ),
+            ));
+        }
         video_patches = video_patches
             .checked_add(geometry.patches)
             .ok_or_else(|| Error::admission(AdmissionError::Video, "video patch count overflow"))?;
@@ -1746,12 +1753,12 @@ fn describe_videos(
         // error from check_budget below, never as a silently dropped tail.
         videos.push(VideoInput {
             description: crate::frontend::images::ImageDescription {
-                identity: processor.semantic_video_identity(&decoded.frames),
+                identity: processor.semantic_video_identity(&frames),
                 width: first.width(),
                 height: first.height(),
                 geometry,
             },
-            frames: std::sync::Arc::new(decoded.frames),
+            frames: std::sync::Arc::new(frames),
             pair_times: decoded.pair_times,
             pair_start_times: decoded.pair_start_times,
         });
