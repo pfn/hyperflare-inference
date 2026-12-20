@@ -790,6 +790,19 @@ mod tests {
     }
 
     #[test]
+    fn video_geometry_spans_chunked_vision_inputs() {
+        let processor = processor();
+        // A whole 120-pair clip exceeds one vision input's patch cap
+        // (16384 patches); prompt-time chunking splits it, so the whole-clip
+        // geometry must be constructible at admission.
+        let geometry = processor.video_geometry(120, 640, 360).unwrap();
+        assert_eq!(geometry.grid_thw, [120, 26, 46]);
+        assert_eq!(geometry.patches, 120 * 1196);
+        assert_eq!(geometry.tokens, 120 * 299);
+        assert!(geometry.patches > processor.limits().max_patches_per_image);
+    }
+
+    #[test]
     fn scale_video_frames_downscales_to_a_pair_token_target() {
         let processor = processor();
         // 640x360 frames pack 299 tokens per temporal pair at full resolution.

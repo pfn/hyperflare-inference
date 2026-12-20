@@ -1234,7 +1234,11 @@ impl ImageProcessor {
     }
 
     /// Geometry of a `pairs`-pair video of frames sized `width` x `height`: the
-    /// resized per-frame grid repeated along the temporal axis, one vision input.
+    /// resized per-frame grid repeated along the temporal axis. For a whole
+    /// clip this patch count spans the vision inputs prompt-time chunking
+    /// splits it into, so it is bounded by the request's feature budget and
+    /// patch total, not the single-input patch cap; per-chunk geometry from
+    /// this same function stays within the cap by the chunk-pair formula.
     pub(crate) fn video_geometry(
         &self,
         pairs: usize,
@@ -1248,7 +1252,6 @@ impl ImageProcessor {
             .ok_or_else(|| {
                 Error::frontend(FrontendError::Input(Failure::new("video patch count overflow")))
             })?;
-        check_image_patches(self.limits, patches)?;
         let merge = match &self.profile {
             Profile::WindowedPatch(_) => windowed_patch::MERGE_SIZE * windowed_patch::MERGE_SIZE,
             _ => MERGE * MERGE,
