@@ -78,7 +78,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
             | ImageLayoutKind::ClassToken
-            | ImageLayoutKind::RowBroken,
+            | ImageLayoutKind::RowBroken
+            | ImageLayoutKind::Windowed,
             "vision_num_features",
         ) => (Int32, 1),
         (
@@ -792,6 +793,7 @@ fn windowed(
     staging.i32("vision_cu_window_seqlens", 0, cu_window);
     staging.i64("vision_reverse_index", 0, reverse_index.iter().map(|packed| packed - start as i64));
     staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
+    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
     staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
     Ok(staging)
 }
