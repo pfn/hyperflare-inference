@@ -32,6 +32,10 @@ rdma = ["flare-selene/rdma"]
 [dependencies]
 rayon = "1.12"
 flare-eos = { path = "../eos" }
+tinymp4 = { git = "https://github.com/lukealonso/tinymp4", rev = "6dbff307077e8b5d7dc09078ab6a5c6670c0adbc" }
+# Fork-path video (video_windowed.rs) uses the pfn tinymp4 fork under a renamed
+# dependency so its nvdec/nvenc API coexists with upstream's tinymp4 usage.
+tinymp4_fork = { package = "tinymp4", git = "https://github.com/pfn/tinymp4", rev = "f112f93", default-features = false, features = ["nvdec", "nvenc"] }
 deepseek-recipe = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "5a548e5caf206009cef9b3c7266c4dd7d29a7553", optional = true }
 deepseek-recipe-core = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "5a548e5caf206009cef9b3c7266c4dd7d29a7553", optional = true }
 deepseek-recipe-encoding = { git = "https://github.com/local-inference-lab/deepseek-recipe", rev = "5a548e5caf206009cef9b3c7266c4dd7d29a7553", optional = true }
@@ -42,7 +46,6 @@ zstd = { version = "0.13", optional = true }
 brotli = { version = "8", optional = true }
 ring = { version = "0.17.14", optional = true }
 thiserror = "2.0"
-tinymp4 = { git = "https://github.com/lukealonso/tinymp4", rev = "6dbff307077e8b5d7dc09078ab6a5c6670c0adbc" }
 flare-selene = { path = "../selene" }
 serde = { version = "1.0", features = ["derive"], optional = true }
 prost = { version = "0.14", optional = true }

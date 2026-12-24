@@ -16,13 +16,17 @@ mod mimo;
 mod glm;
 mod area_budget;
 mod moonvit;
+mod windowed_patch;
 mod orientation;
 mod conditioned;
+mod nv12;
+pub(crate) mod video_windowed;
 mod padded_grid;
 mod record;
 pub use conditioned::{
     ImageDescription, ImageEncoding, ImageInput, ImageSource, PreparedImageInput, VideoClipSource,
 };
+pub(crate) use video_windowed::VideoInput;
 pub(crate) mod packing;
 mod patches;
 mod patch_merge;
@@ -68,7 +72,9 @@ impl Default for ImageLimits {
     fn default() -> Self {
         Self {
             max_input_pixels: 64 * 1024 * 1024,
-            max_encoded_bytes: 32 * 1024 * 1024,
+            // Media byte floor: matches the raised recipe `image_bytes` knob so
+            // cores exported with it admit large media without a re-export.
+            max_encoded_bytes: 128 * 1024 * 1024,
             max_images: 16_384,
             max_patches_per_image: 16_384,
             max_total_patches: 16_384,
@@ -261,6 +267,13 @@ pub struct ProcessedImages {
     pub interpolation_indices: Vec<[i64; 4]>,
     pub interpolation_weights: Vec<[f32; 4]>,
     pub cu_seqlens: Vec<i32>,
+    /// Window-attention segment boundaries in packed patch order; empty for profiles whose
+    /// encoder has no windowed layers (only `WindowedPatch` fills it).
+    pub cu_window_seqlens: Vec<i32>,
+    /// Transformers' `reverse_indices = argsort(window_index)`: `reverse_index[r]` is the
+    /// packed (window-order) position of raster patch `r`, so gathering packed rows by it
+    /// restores raster order. Empty for profiles packed in raster order already.
+    pub reverse_index: Vec<i64>,
 }
 
 impl ProcessedImages {
@@ -297,6 +310,25 @@ pub struct ImagePrompt {
     pub position_ids: [Vec<i64>; 4],
     pub rope_delta: i64,
     pub item_expansions: Vec<ExpandedMediaSpan>,
+}
+
+/// Per-video expansion data, in video order. The layout renders its own
+/// prompt form from the per-group timestamp prefixes.
+#[derive(Clone, Debug)]
+pub struct VideoExpansion {
+    pub geometry: ImageGeometry,
+    /// Semantic identity of the decoded video; the conditioning cache key.
+    pub identity: [u8; 32],
+    /// Encoded per-group timestamp text, one entry per temporal pair.
+    pub group_prefixes: Vec<Vec<u32>>,
+}
+
+/// Which request input a prompt expansion consumes: images and videos are
+/// referenced by their index in the request's own lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpansionInput {
+    Image(usize),
+    Video(usize),
 }
 
 #[derive(Default)]
@@ -339,6 +371,7 @@ pub enum ImageSettings {
     PaddedGrid {},
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
+    WindowedPatch(WindowedPatchImageSettings),
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -367,6 +400,7 @@ impl ImageSettings {
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Self::WindowedPatch(_) => ImagePreparationKind::WindowedPatch,
         }
     }
 }
@@ -432,6 +466,26 @@ pub struct MaxSidePatchMergeImageSettings {
     pub image_end_token: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageEnvelopeTokens {
+    pub start_token: String,
+    pub end_token: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowedPatchImageSettings {
+    pub max_image_tokens: usize,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<ImageEnvelopeTokens>,
+    /// Token the layout expands for video inputs; absent when the core
+    /// declares no video input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_token_id: Option<u32>,
+}
 #[derive(Clone)]
 enum Profile {
     Qwen(qwen::QwenProcessor),
@@ -446,6 +500,7 @@ enum Profile {
     PaddedGrid,
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
+    WindowedPatch(windowed_patch::Processor),
 }
 
 impl ImageProcessor {
@@ -485,6 +540,9 @@ impl ImageProcessor {
             }
             ImageSettings::Mimo(settings) => Profile::MiMo(mimo::load(&settings, limits)?),
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
+            ImageSettings::WindowedPatch(settings) => {
+                Profile::WindowedPatch(windowed_patch::Processor::load(settings, limits)?)
+            }
             ImageSettings::Qwen(settings) => {
                 Profile::Qwen(qwen::QwenProcessor::load(&settings, limits)?)
             }
@@ -791,6 +849,22 @@ impl ImageProcessor {
         Ok(processed)
     }
 
+    /// Identity of the decoded sampled-frame sequence consumed by this preparation
+    /// profile: frame count, per-frame dimensions, and all pixel bytes.
+    pub fn semantic_video_identity(&self, frames: &[RgbImage]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"flare-conditioned-video-v1\0");
+        hash.update(self.identity_domain);
+        hash.update((frames.len() as u64).to_le_bytes());
+        for frame in frames {
+            hash.update((frame.width as u64).to_le_bytes());
+            hash.update((frame.height as u64).to_le_bytes());
+            hash.update(frame.pixels());
+        }
+        hash.finalize().into()
+    }
+
     /// Identity of the decoded representation consumed by this preparation profile.
     pub fn semantic_identity(&self, image: &RgbImage) -> [u8; 32] {
         use sha2::{Digest, Sha256};
@@ -874,12 +948,14 @@ impl ImageProcessor {
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Profile::WindowedPatch(_) => ImagePreparationKind::WindowedPatch,
         }
     }
 
     pub(crate) fn envelope(&self) -> Option<&patch_merge::Envelope> {
         match &self.profile {
             Profile::PatchMerge(processor) => Some(&processor.envelope),
+            Profile::WindowedPatch(processor) => processor.envelope.as_ref(),
             _ => None,
         }
     }
@@ -887,6 +963,7 @@ impl ImageProcessor {
     fn envelope_mut(&mut self) -> Option<&mut patch_merge::Envelope> {
         match &mut self.profile {
             Profile::PatchMerge(processor) => Some(&mut processor.envelope),
+            Profile::WindowedPatch(processor) => processor.envelope.as_mut(),
             _ => None,
         }
     }
@@ -910,6 +987,7 @@ impl ImageProcessor {
             Profile::AreaBudget(processor) => Some(processor.max_soft_tokens()),
             Profile::PatchMerge(processor) => Some(processor.max_feature_tokens()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.max_feature_tokens()),
+            Profile::WindowedPatch(processor) => Some(processor.max_image_tokens()),
             _ => None,
         }
     }
@@ -930,6 +1008,7 @@ impl ImageProcessor {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
+            Profile::WindowedPatch(_) => Some(windowed_patch::MERGE_SIZE * windowed_patch::MERGE_SIZE),
             _ => None,
         }
     }
@@ -966,19 +1045,21 @@ impl ImageProcessor {
     pub(crate) fn bind_frontend(
         &mut self,
         frontend: &Frontend,
+        feature_token: Option<u32>,
     ) -> Result<Option<patch_merge::ResolvedEnvelope>> {
         self.envelope_mut()
-            .map(|envelope| envelope.bind_frontend(frontend))
+            .map(|envelope| envelope.bind_frontend(frontend, feature_token))
             .transpose()
     }
 
     pub(crate) fn resolve_envelope(
         &self,
         frontend: &Frontend,
+        feature_token: Option<u32>,
     ) -> Result<patch_merge::ResolvedEnvelope> {
         self.envelope()
             .ok_or("image preparation profile defines no envelope tokens")?
-            .resolve(frontend)
+            .resolve(frontend, feature_token)
     }
 
     pub(crate) fn resolve_glm_markers_uncached(
@@ -1441,6 +1522,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
+            Profile::WindowedPatch(profile) => profile.geometry(width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1457,6 +1539,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
+            Profile::WindowedPatch(profile) => profile.resized_rgb(image),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1478,13 +1561,120 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
+            Profile::WindowedPatch(profile) => profile.process(images),
         }
     }
+
+    /// Packs a sampled frame sequence as one video vision input for the
+    /// WindowedPatch profile (the fork-path video pipeline).
+    pub fn process_frames(&self, frames: &[RgbImage]) -> Result<ProcessedImages> {
+        let images = match &self.profile {
+            Profile::WindowedPatch(profile) => profile.process_frames(frames)?,
+            _ => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "video input is not supported by this image processor",
+                ))))
+            }
+        };
+        self.counts
+            .prepared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(images)
+    }
+
+    /// The token the layout expands for video inputs: the Qwen video pad or
+    /// the WindowedPatch profile's declared video token. `None` when the
+    /// profile defines no video input.
+    pub fn video_feature_token(&self) -> Option<u32> {
+        match &self.profile {
+            Profile::Qwen(profile) => Some(profile.video_token_id),
+            Profile::WindowedPatch(profile) => profile.video_token_id,
+            _ => None,
+        }
+    }
+
+    /// Geometry of a `pairs`-pair video of frames sized `width` x `height`: the
+    /// resized per-frame grid repeated along the temporal axis. For a whole
+    /// clip this patch count spans the vision inputs prompt-time chunking
+    /// splits it into, so it is bounded by the request's feature budget and
+    /// patch total, not the single-input patch cap; per-chunk geometry from
+    /// this same function stays within the cap by the chunk-pair formula.
+    pub(crate) fn video_geometry(
+        &self,
+        pairs: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<ImageGeometry> {
+        let frame = self.geometry(width, height)?;
+        let patches = frame
+            .patches
+            .checked_mul(pairs)
+            .ok_or_else(|| {
+                Error::frontend(FrontendError::Input(Failure::new("video patch count overflow")))
+            })?;
+        let merge = match &self.profile {
+            Profile::WindowedPatch(_) => windowed_patch::MERGE_SIZE * windowed_patch::MERGE_SIZE,
+            _ => MERGE * MERGE,
+        };
+        Ok(ImageGeometry {
+            height: frame.height,
+            width: frame.width,
+            grid_thw: [pairs as i64, frame.grid_thw[1], frame.grid_thw[2]],
+            patches,
+            tokens: patches / merge,
+        })
+    }
+
+    /// Rescales video frames in place so one temporal pair costs at most
+    /// `max_tokens_per_pair` merged tokens under this profile's geometry,
+    /// trading frame resolution for duration. A no-op when the frames already
+    /// fit. Returns the per-pair token cost after scaling.
+    pub(crate) fn scale_video_frames(
+        &self,
+        frames: &mut [RgbImage],
+        max_tokens_per_pair: usize,
+    ) -> Result<usize> {
+        let Some(first) = frames.first() else {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "video frame sequence is empty",
+            ))));
+        };
+        let full = self.geometry(first.width(), first.height())?;
+        if full.tokens <= max_tokens_per_pair {
+            return Ok(full.tokens);
+        }
+        let rows = full.grid_thw[1] as usize;
+        let cols = full.grid_thw[2] as usize;
+        // Pixel extents are exact grid × patch-size products in every video
+        // profile, so resizing to a scaled grid's extents reproduces that grid
+        // exactly instead of letting the profile pick a neighboring one.
+        let unit_h = full.height / rows;
+        let unit_w = full.width / cols;
+        let merge = match &self.profile {
+            Profile::WindowedPatch(_) => windowed_patch::MERGE_SIZE,
+            _ => MERGE,
+        };
+        let scale = (max_tokens_per_pair as f64 / full.tokens as f64).sqrt();
+        let scaled_rows = ((rows as f64 * scale) as usize / merge * merge).max(merge);
+        let scaled_cols = ((cols as f64 * scale) as usize / merge * merge).max(merge);
+        let (width, height) = (scaled_cols * unit_w, scaled_rows * unit_h);
+        for frame in frames.iter_mut() {
+            let pixels = resize::lanczos(frame, width, height);
+            *frame = RgbImage::new(width, height, pixels).map_err(|_| {
+                Error::frontend(FrontendError::Input(Failure::new(
+                    "video frame resize produced the wrong pixel count",
+                )))
+            })?;
+        }
+        Ok(self.geometry(width, height)?.tokens)
+    }
+
     pub fn expand_prompt(
         &self,
         frontend: &Frontend,
         prompt_token_ids: &[u32],
         images: &ProcessedImages,
+        videos: &[VideoExpansion],
     ) -> Result<ImagePrompt> {
         self.expand_prompt_with_timestamps(frontend, prompt_token_ids, images, &[])
     }
@@ -1522,6 +1712,9 @@ impl ImageProcessor {
             Profile::AreaBudget(_) => {
                 Err("area-budget image expansion requires its prepared layout".into())
             }
+            Profile::WindowedPatch(_) => {
+                Err("windowed-patch image expansion requires its prepared layout".into())
+            }
         }
     }
 }
@@ -1542,6 +1735,7 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::PatchMerge
         | ImagePreparationKind::AreaBudget
         | ImagePreparationKind::MaxSidePatchMerge => None,
+        ImagePreparationKind::WindowedPatch => Some(windowed_patch::FEATURES),
     }
 }
 fn check_input_extent(limits: ImageLimits, width: usize, height: usize) -> Result<()> {
@@ -1750,4 +1944,5 @@ mod tests {
         );
         assert!(processor.decode_png(&bytes[..bytes.len() - 12]).is_err());
     }
+
 }

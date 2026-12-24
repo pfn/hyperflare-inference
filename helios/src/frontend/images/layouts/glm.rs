@@ -48,6 +48,7 @@ pub(crate) fn prepare_input(
             Vec::new()
         };
         return Ok(PreparedInput {
+            expansion_inputs: Vec::new(),
             tokens: rendered.token_ids.clone(),
             token_expansions: Vec::new(),
             data: PromptData {
@@ -253,6 +254,7 @@ pub(crate) fn prepare_input(
     Ok(PreparedInput {
         tokens,
         token_expansions,
+        expansion_inputs: vec![],
         data,
         conditioning,
         conditioned_inputs: vec![],

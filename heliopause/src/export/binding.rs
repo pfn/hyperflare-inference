@@ -2172,6 +2172,130 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn windowed_patch_frontend_settings_round_trip_through_prost_reflect_and_helios() {
+        use prost::Message;
+
+        for (input_image, expected_envelope, expected_video_token) in [
+            (
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                    }
+                }),
+                None,
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "envelope": {
+                            "start_token": "<|image_start|>",
+                            "end_token": "<|image_end|>",
+                        },
+                    }
+                }),
+                Some(super::super::wire::ImageEnvelopeTokens {
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "envelope": {
+                            "start_token": "<|image_start|>",
+                            "end_token": "<|image_end|>",
+                        },
+                        "video_token_id": 200091,
+                    }
+                }),
+                Some(super::super::wire::ImageEnvelopeTokens {
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                Some(200091),
+            ),
+        ] {
+            let input = serde_json::json!({
+                "tokenizer": {},
+                "image": input_image,
+                "eos_token_ids": [1],
+            });
+            let parsed: super::super::wire::FrontendSettings =
+                message("FrontendSettings", &input).unwrap();
+            let image_wire = parsed.image.as_ref().unwrap();
+            assert_eq!(image_wire.encode_to_vec()[0], 0x6A);
+            let Some(super::super::wire::image_settings::Profile::WindowedPatch(profile)) =
+                image_wire.profile.as_ref()
+            else {
+                panic!("expected WindowedPatch profile");
+            };
+            assert_eq!(profile.max_image_tokens, 4096);
+            assert_eq!(profile.envelope, expected_envelope);
+            assert_eq!(profile.video_token_id, expected_video_token);
+
+            let wire_bytes = parsed.encode_to_vec();
+            let decoded =
+                super::super::wire::FrontendSettings::decode(wire_bytes.as_slice()).unwrap();
+            let helios_json =
+                helios_core::runtime_core::test_support::frontend_settings_json(decoded).unwrap();
+            assert_eq!(helios_json["image"], input["image"]);
+            let frontend: helios_core::frontend::FrontendSettings =
+                serde_json::from_value(helios_json).unwrap();
+            let settings = frontend.image.unwrap();
+            assert_eq!(
+                settings.preparation_kind(),
+                helios_core::model::contract::ImagePreparationKind::WindowedPatch
+            );
+            let processor =
+                helios_core::frontend::images::ImageProcessor::load(settings, Default::default())
+                    .unwrap();
+            assert_eq!(processor.geometry(112, 112).unwrap().tokens, 16);
+        }
+
+        // Legacy flat start_token / end_token keys must be rejected by prost_reflect.
+        let legacy_flat = serde_json::json!({
+            "tokenizer": {},
+            "image": {
+                "windowed_patch": {
+                    "max_image_tokens": 4096,
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_std": [0.5, 0.5, 0.5],
+                    "start_token": "<|image_start|>",
+                    "end_token": "<|image_end|>",
+                }
+            },
+            "eos_token_ids": [1],
+        });
+        assert!(
+            message::<super::super::wire::FrontendSettings>("FrontendSettings", &legacy_flat)
+                .is_err()
+        );
+
+        let contract: super::super::wire::FrontendContract = message(
+            "FrontendContract",
+            &serde_json::json!({
+                "image_preparation": "WINDOWED_PATCH_IMAGE_PREPARATION",
+                "image_layout": "WINDOWED_IMAGE_LAYOUT",
+                "assistant_marker": "assistant",
+            }),
+        )
+        .unwrap();
+        assert_eq!(contract.image_preparation, Some(13));
+        assert_eq!(contract.image_layout, Some(12));
+        assert!(contract.encode_to_vec().starts_with(&[0x18, 0x0d, 0x20, 0x0c]));
+    }
     #[test]
     fn serving_contract_parser_preserves_speech_output_limits() {
         let input = serde_json::json!({

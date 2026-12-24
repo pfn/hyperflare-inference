@@ -145,6 +145,9 @@ pub struct ModelConfig {
     /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
     /// `None` means all pages reside in device memory.
     pub device_pages: Option<u32>,
+    /// Token that bears vision features besides the image feature token: the Qwen
+    /// video pad. `None` when the preparation profile defines no second feature token.
+    pub video_feature_token: Option<u32>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -344,6 +347,9 @@ pub struct PreparedInput {
     pub tokens: Vec<u32>,
     /// Original placeholder token index and the additional tokens in its prepared expansion.
     pub token_expansions: Vec<(usize, usize)>,
+    /// Which request input each expansion consumes, in placeholder order. Empty when
+    /// every expansion is an image (the image list is the input list).
+    pub expansion_inputs: Vec<crate::frontend::images::ExpansionInput>,
     pub data: PromptData,
     pub conditioning: Vec<crate::cache::ConditioningEvent>,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
@@ -511,6 +517,7 @@ pub fn validate_continuation_prompt_data(
         return Err("prompt arrays violate prepared geometry".into());
     }
     if let Some(layout) = &config.contract.frontend.image_tokens {
+
         if data.vision_token_indices.len() != tokens.len()
             || tokens
                 .iter()

@@ -255,6 +255,25 @@ pub(super) fn frontend_settings_for(
                 Profile::Radio(_) => serde_json::json!({"radio": {}}),
                 Profile::Glm(_) => serde_json::json!({"glm": {}}),
                 Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
+                Profile::WindowedPatch(config) => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("max_image_tokens".into(), serde_json::json!(config.max_image_tokens));
+                    map.insert("image_mean".into(), serde_json::json!(config.image_mean));
+                    map.insert("image_std".into(), serde_json::json!(config.image_std));
+                    if let Some(envelope) = config.envelope {
+                        map.insert(
+                            "envelope".into(),
+                            serde_json::json!({
+                                "start_token": envelope.start_token,
+                                "end_token": envelope.end_token,
+                            }),
+                        );
+                    }
+                    if let Some(video_token_id) = config.video_token_id {
+                        map.insert("video_token_id".into(), serde_json::json!(video_token_id));
+                    }
+                    serde_json::json!({"windowed_patch": serde_json::Value::Object(map)})
+                }
             })
         })
         .transpose()?;
@@ -1320,6 +1339,128 @@ mod tests {
             .unwrap();
             assert_eq!(processor.geometry(672, 672).unwrap().tokens, 256);
         }
+    }
+
+    #[test]
+    fn serialized_windowed_patch_image_settings_and_preparation_kind_round_trip_on_wire() {
+        // WindowedPatch image settings occupy ImageSettings oneof field 13 (tag 0x6A), while
+        // WINDOWED_PATCH_IMAGE_PREPARATION (field 3, tag 0x18) encodes as enum value 13 and
+        // WINDOWED_IMAGE_LAYOUT (field 4, tag 0x20) encodes as enum value 12 in FrontendContract.
+        for (envelope, video_token, expected_json) in [
+            (
+                None,
+                None,
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                    }
+                }),
+            ),
+            (
+                Some(wire::ImageEnvelopeTokens {
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                None,
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "envelope": {
+                            "start_token": "<|image_start|>",
+                            "end_token": "<|image_end|>",
+                        },
+                    }
+                }),
+            ),
+            (
+                Some(wire::ImageEnvelopeTokens {
+                    start_token: "<|image_start|>".into(),
+                    end_token: "<|image_end|>".into(),
+                }),
+                Some(200091),
+                serde_json::json!({
+                    "windowed_patch": {
+                        "max_image_tokens": 4096,
+                        "image_mean": [0.5, 0.5, 0.5],
+                        "image_std": [0.5, 0.5, 0.5],
+                        "envelope": {
+                            "start_token": "<|image_start|>",
+                            "end_token": "<|image_end|>",
+                        },
+                        "video_token_id": 200091,
+                    }
+                }),
+            ),
+        ] {
+            let profile = wire::WindowedPatchImageSettings {
+                max_image_tokens: 4096,
+                image_mean: vec![0.5; 3],
+                image_std: vec![0.5; 3],
+                envelope,
+                video_token_id: video_token,
+            };
+            let image_settings = wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::WindowedPatch(profile)),
+            };
+            let image_bytes = image_settings.encode_to_vec();
+            // Field 13 (windowed_patch), length-delimited: (13 << 3) | 2.
+            assert_eq!(image_bytes[0], 0x6A);
+            let value = wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                image: Some(image_settings),
+                eos_token_ids: vec![1],
+                ..Default::default()
+            };
+            let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(decoded, value);
+            let json = frontend_settings(decoded).unwrap();
+            assert_eq!(json["image"], expected_json);
+            #[cfg(feature = "server")]
+            {
+                let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
+                let settings = frontend.image.unwrap();
+                assert_eq!(
+                    settings.preparation_kind(),
+                    crate::model::contract::ImagePreparationKind::WindowedPatch
+                );
+                let processor =
+                    crate::frontend::images::ImageProcessor::load(settings, Default::default())
+                        .unwrap();
+                assert_eq!(processor.geometry(112, 112).unwrap().tokens, 16);
+            }
+        }
+        assert_eq!(
+            wire::ImagePreparationKind::WindowedPatchImagePreparation as i32,
+            13
+        );
+        assert_eq!(
+            wire::ImageLayoutKind::WindowedImageLayout as i32,
+            12
+        );
+        let contract_wire = wire::FrontendContract {
+            image_preparation: Some(wire::ImagePreparationKind::WindowedPatchImagePreparation as i32),
+            image_layout: Some(wire::ImageLayoutKind::WindowedImageLayout as i32),
+            assistant_marker: "assistant".into(),
+            ..Default::default()
+        };
+        let contract_bytes = contract_wire.encode_to_vec();
+        assert!(contract_bytes.starts_with(&[0x18, 0x0d, 0x20, 0x0c]));
+        let decoded_contract = wire::FrontendContract::decode(contract_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_contract, contract_wire);
+        let contract: crate::model::contract::FrontendContract =
+            serde_json::from_value(serde_json::to_value(decoded_contract).unwrap()).unwrap();
+        assert_eq!(
+            contract.image_preparation,
+            Some(crate::model::contract::ImagePreparationKind::WindowedPatch)
+        );
+        assert_eq!(
+            contract.image_layout,
+            Some(crate::model::contract::ImageLayoutKind::Windowed)
+        );
     }
 
     #[test]

@@ -124,6 +124,7 @@ pub(crate) fn prepare_input(
         )
     };
     Ok(PreparedInput {
+        expansion_inputs: Vec::new(),
         tokens,
         token_expansions,
         data: PromptData {

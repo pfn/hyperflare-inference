@@ -463,14 +463,16 @@ a trailing generation header and rejecting continuation), and the TML encoder
 (deciding from control token IDs and tokenizing request text as ordinary) record
 no ordinary ranges. Image layout data declares feature IDs and atomic spans;
 layout code produces positions, mappings, and vision tensors for generic packing.
-For `Bracketed` vision cores, server bootstrap and `Server::start` verify
-`image_preparation` parity, check `patch_features` and `patches_per_feature`,
-require `frontend.image_tokens` (using its pairwise-distinct `feature_token`,
-`span.start_token`, and `span.end_token` directly when `span` is declared, and
-requiring a processor with envelope token strings only when `span` is absent),
-require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
-`ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
-against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
+For `Bracketed` and `Windowed` vision cores, server bootstrap and
+`Server::start` verify `image_preparation` parity, check `patch_features` and
+`patches_per_feature`, require `frontend.image_tokens` (using its
+pairwise-distinct `feature_token`, `span.start_token`, and `span.end_token`
+directly when `span` is declared—rejecting marker-only processor envelopes in
+that mode—and requiring a processor with envelope token strings only when
+`span` is absent), require `image_tokens.span` whenever graphs bind
+`ImageLeftContext` or `ImageRightContext`, bound the maximum atomic image
+envelope (`max_image_tokens + 2`) against `prefill_chunk_size` and
+`span.max_tokens` when `span` is declared, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
 For `RowBroken` vision cores, `MAX_SIDE_PATCH_MERGE` preparation resizes images
 within `max_image_size` on merge-block boundaries and packs CHW patches in
@@ -518,6 +520,12 @@ frames are decoded lazily on demand through a bounded sliding window during
 NVDEC work). `Server::start` fails closed by dropping `Modality::Video` when
 hardware NVDEC probing on the live rank-0 CUDA context fails or no CUDA context
 is available.
+
+`WINDOWED_IMAGE_LAYOUT` stages per-capacity `vision_cu_window_seqlens` and
+`vision_reverse_index` tensors alongside `WINDOWED_PATCH_IMAGE_PREPARATION`
+(`ImagePreparationKind = 13`, `ImageSettings.windowed_patch = 13`; the tags
+claim the next free values because upstream main assigned 12 and layout 11 to
+`MAX_SIDE_PATCH_MERGE` and `ROW_BROKEN` after this profile was drafted).
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

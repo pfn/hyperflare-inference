@@ -44,6 +44,7 @@ pub(crate) fn pixel_row_width(
         ImageLayoutKind::Radio => ImagePreparationKind::Radio,
         ImageLayoutKind::Glm => ImagePreparationKind::Glm,
         ImageLayoutKind::ClassToken => ImagePreparationKind::PaddedGrid,
+        ImageLayoutKind::Windowed => ImagePreparationKind::WindowedPatch,
         ImageLayoutKind::Bracketed | ImageLayoutKind::RowBroken => unreachable!(),
     };
     Ok(super::fixed_patch_features(prep).expect("every non-Bracketed layout has fixed width"))
@@ -85,7 +86,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken,
+            | ImageLayoutKind::ClassToken
+            | ImageLayoutKind::Windowed,
             "vision_interpolation_indices",
         ) => (Int64, patches * 4),
         (
@@ -93,9 +95,14 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken,
+            | ImageLayoutKind::ClassToken
+            | ImageLayoutKind::Windowed,
             "vision_interpolation_weights",
         ) => (Float32, patches * 4),
+        // One cumulative segment entry per 32×32-patch window (`patches / 64 + 1` at most for
+        // an even-sided grid) plus the leading zero.
+        (ImageLayoutKind::Windowed, "vision_cu_window_seqlens") => (Int32, patches / 64 + 2),
+        (ImageLayoutKind::Windowed, "vision_reverse_index") => (Int64, patches),
         (ImageLayoutKind::Mimo, "vision_column_indices" | "vision_row_indices") => {
             (Int32, patches / 4)
         }
@@ -116,8 +123,15 @@ pub(crate) fn prepare(
     images: &ProcessedImages,
     image: usize,
     destination_feature_offset: usize,
+    graph_capacity: usize,
 ) -> Result<UploadBatch> {
     let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
+    if !config.contract.vision.patch_capacities.contains(&graph_capacity) {
+        return Err("vision submission capacity is not prepared".into());
+    }
+    if geometry.patches > graph_capacity {
+        return Err("scheduled image exceeds prepared vision graph capacity".into());
+    }
     if destination_feature_offset.checked_add(geometry.tokens)
         .is_none_or(|end| end > config.contract.vision.features_per_request) {
         return Err("invalid destination vision feature extent".into());
@@ -133,6 +147,7 @@ pub(crate) fn prepare(
         ImageLayoutKind::Step => step(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::Windowed => windowed(config, handle, images, image, destination_feature_offset, graph_capacity),
     }
 }
 
@@ -689,6 +704,97 @@ fn class_token(
     staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
     Ok(staging)
 }
+/// Window-ordered patches with bilinear position interpolation, per-window cumulative
+/// segment lengths padded to the selected graph's bound width by repeating the patch
+/// count, and the per-image raster-to-packed reverse index, each rebased to the
+/// scheduled image.
+fn windowed(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+    graph_capacity: usize,
+) -> Result<UploadBatch> {
+    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
+    let mut start = 0usize;
+    let mut window_start = 0usize;
+    for prior in &images.geometry[..image] {
+        let [pt, ph, pw] = prior.grid_thw;
+        if pt != 1
+            || ph <= 0
+            || pw <= 0
+            || ph % 2 != 0
+            || pw % 2 != 0
+            || (ph as usize).checked_mul(pw as usize) != Some(prior.patches)
+        {
+            return Err("invalid windowed image extent".into());
+        }
+        start = start
+            .checked_add(prior.patches)
+            .ok_or("vision patch extent overflow")?;
+        let prior_windows = super::windowed_patch::windows(prior)
+            .ok_or("invalid windowed image extent")?;
+        window_start = window_start
+            .checked_add(prior_windows)
+            .ok_or("vision window count overflow")?;
+    }
+    let end = start
+        .checked_add(geometry.patches)
+        .ok_or("vision patch extent overflow")?;
+    let start_i32 = i32::try_from(start).map_err(|_| "vision patch extent exceeds int32")?;
+    let end_i32 = i32::try_from(end).map_err(|_| "vision patch extent exceeds int32")?;
+    let [t, h, w] = geometry.grid_thw;
+    // One image is t = 1; a video clip packs as one input with t = its pair
+    // count. Either way the patch grid is t·h·w with even h and w.
+    if t == 0 || h <= 0 || w <= 0 || h % 2 != 0 || w % 2 != 0
+        || (t as usize)
+            .checked_mul(h as usize)
+            .and_then(|t_h| t_h.checked_mul(w as usize))
+            != Some(geometry.patches)
+        || geometry.tokens != geometry.patches / 4 || config.contract.vision.patches_per_feature != 4
+        || geometry.patches > graph_capacity
+        || handle.slot as usize >= config.limits.max_active || handle.generation == 0 || handle.generation > i64::MAX as u64 {
+        return Err("invalid windowed image extent".into());
+    }
+    let windows = super::windowed_patch::windows(geometry)
+        .ok_or("invalid windowed image extent")?;
+    let window_end = window_start
+        .checked_add(windows)
+        .ok_or("vision window count overflow")?;
+    let cu_window = images
+        .cu_window_seqlens
+        .get(window_start..=window_end)
+        .ok_or("truncated vision window segments")?;
+    if cu_window.first() != Some(&start_i32) || cu_window.last() != Some(&end_i32) {
+        return Err("vision window segments differ from the image extent".into());
+    }
+    let padded = graph_capacity / 64 + 2;
+    if cu_window.len() > padded {
+        return Err("vision window segments exceed prepared graph capacity".into());
+    }
+    let mut cu_window: Vec<i32> = cu_window.iter().map(|n| n - start_i32).collect();
+    cu_window.resize(padded, geometry.patches as i32);
+    let reverse_index = images
+        .reverse_index
+        .get(start..end)
+        .ok_or("truncated vision reverse index")?;
+    if reverse_index.iter().any(|packed| !(start as i64..end as i64).contains(packed)) {
+        return Err("vision reverse index leaves the image extent".into());
+    }
+    let width = pixel_row_width(ImageLayoutKind::Windowed, &config.contract.vision)?;
+    let mut staging = UploadBatch::default();
+    staging.put("vision_pixel_values", 0, images.pixel_values.get(start*width..end*width).ok_or("truncated vision pixels")?.iter().copied().flat_map(f32::to_le_bytes));
+    staging.i64("vision_interpolation_indices", 0, images.interpolation_indices.get(start..end).ok_or("truncated vision interpolation indices")?.iter().flatten().copied());
+    staging.put("vision_interpolation_weights", 0, images.interpolation_weights.get(start..end).ok_or("truncated vision interpolation weights")?.iter().flatten().copied().flat_map(f32::to_le_bytes));
+    staging.i64("vision_position_ids", 0, images.position_ids.get(start..end).ok_or("truncated vision positions")?.iter().flatten().copied());
+    staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32]);
+    staging.i32("vision_cu_window_seqlens", 0, cu_window);
+    staging.i64("vision_reverse_index", 0, reverse_index.iter().map(|packed| packed - start as i64));
+    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
+    staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
+    Ok(staging)
+}
 
 fn row_broken(
     config: &ModelConfig,
@@ -713,10 +819,9 @@ fn row_broken(
 mod tests {
     use super::*;
     use crate::frontend::images::{
-        AreaBudgetImageSettings, DeepseekRowMajorImageSettings, ImageGeometry, ImageLimits,
-        ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings, MimoImageSettings,
-        PatchMergeImageSettings, QwenImageSettings,
+        AreaBudgetImageSettings, DeepseekRowMajorImageSettings, ImageGeometry, ImageLimits, ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings, MimoImageSettings, PatchMergeImageSettings, QwenImageSettings, ImageEnvelopeTokens, RgbImage, WindowedPatchImageSettings,
     };
+    use crate::model::contract::ImagePreparationKind;
 
     fn bracketed_config(patches_per_feature: usize, patch_features: usize) -> ModelConfig {
         let mut config = crate::frontend::test_support::model_config(
@@ -765,6 +870,8 @@ mod tests {
                 interpolation_indices: vec![],
                 interpolation_weights: vec![],
                 cu_seqlens: vec![0, 18],
+                cu_window_seqlens: vec![],
+                reverse_index: vec![],
             };
             let batch = bracketed(&config, handle, &images, 0, 5).unwrap();
             let uploads = batch.uploads();
@@ -963,6 +1070,25 @@ mod tests {
                 4,
                 588,
             ),
+            (
+                ImageSettings::WindowedPatch(WindowedPatchImageSettings {
+                    max_image_tokens: 4096,
+                    image_mean: [0.5; 3],
+                    image_std: [0.5; 3],
+                    envelope: Some(ImageEnvelopeTokens {
+                        start_token: "<|image_start|>".into(),
+                        end_token: "<|image_end|>".into(),
+                    }),
+                                    video_token_id: None,
+}),
+                ImageLimits {
+                    patches_per_feature: 4,
+                    ..ImageLimits::default()
+                },
+                ImageLayoutKind::Windowed,
+                4,
+                0,
+            ),
         ];
         for (settings, limits, layout, patches_per_feature, patch_features) in cases {
             let processor = ImageProcessor::load(settings, limits).unwrap();
@@ -1020,7 +1146,7 @@ mod tests {
             slot: 0,
             generation: 1,
         };
-        let batch = prepare(&config, handle, &processed, 0, 7).unwrap();
+        let batch = prepare(&config, handle, &processed, 0, 7, 12100).unwrap();
 
         assert_eq!(
             tensor_layout(ImageLayoutKind::RowBroken, &config.contract.vision, "vision_pixel_values", 8).unwrap(),
@@ -1069,7 +1195,7 @@ mod tests {
 
         let mut extra_positions = processed.clone();
         extra_positions.position_ids.push([9, 9]);
-        let pos_err = match prepare(&config, handle, &extra_positions, 0, 0) {
+        let pos_err = match prepare(&config, handle, &extra_positions, 0, 0, 12100) {
             Ok(_) => panic!("expected mismatched position_ids length to fail"),
             Err(err) => err.to_string(),
         };
@@ -1094,6 +1220,8 @@ mod tests {
             generation: 1,
         };
         let make_images = |grid_thw: [i64; 3], patches: usize, tokens: usize| ProcessedImages {
+            cu_window_seqlens: Vec::new(),
+            reverse_index: Vec::new(),
             pixel_values: vec![0.25; patches * 1536],
             geometry: vec![ImageGeometry {
                 height: 64,
@@ -1110,7 +1238,7 @@ mod tests {
 
         // Per-pair Qwen video or still image: T=1, H=4, W=4 -> 16 patches, 4 features, cu_seqlens [0, 16].
         let pair = make_images([1, 4, 4], 16, 4);
-        let batch = prepare(&config, handle, &pair, 0, 5).unwrap();
+        let batch = prepare(&config, handle, &pair, 0, 5, 1024).unwrap();
         let uploads = batch.uploads();
         let bytes = |name: &str| -> &[u8] {
             &uploads
@@ -1138,7 +1266,7 @@ mod tests {
             make_images([1, 4, 4], 32, 8),
         ] {
             assert!(
-                prepare(&config, handle, &bad, 0, 0).is_err(),
+                prepare(&config, handle, &bad, 0, 0, 1024).is_err(),
                 "expected invalid Qwen vision extent to fail for {:?}",
                 bad.geometry[0].grid_thw
             );
@@ -1163,6 +1291,8 @@ mod tests {
             generation: 1,
         };
         let make_images = |grid_thw: [i64; 3], patches: usize, tokens: usize| ProcessedImages {
+            cu_window_seqlens: Vec::new(),
+            reverse_index: Vec::new(),
             pixel_values: vec![0.25; patches * 1176],
             geometry: vec![ImageGeometry {
                 height: 56,
@@ -1178,7 +1308,7 @@ mod tests {
         };
 
         let chunk = make_images([1, 4, 4], 16, 4);
-        let batch = prepare(&config, handle, &chunk, 0, 12).unwrap();
+        let batch = prepare(&config, handle, &chunk, 0, 12, 1024).unwrap();
         let uploads = batch.uploads();
         let bytes = |name: &str| -> &[u8] {
             &uploads
@@ -1206,10 +1336,46 @@ mod tests {
             make_images([1, 4, 4], 32, 8),
         ] {
             assert!(
-                prepare(&config, handle, &bad, 0, 0).is_err(),
+                prepare(&config, handle, &bad, 0, 0, 1024).is_err(),
                 "expected invalid GLM vision extent to fail for {:?}",
                 bad.geometry[0].grid_thw
             );
+        }
+    }
+
+    fn windowed_config() -> ModelConfig {
+        let mut contract = crate::model::testing::metadata();
+        contract.frontend.image_layout = Some(ImageLayoutKind::Windowed);
+        contract.frontend.image_preparation = Some(ImagePreparationKind::WindowedPatch);
+        contract.vision.patches_per_feature = 4;
+        contract.vision.patch_capacities = vec![1024, 4096, 16384];
+        contract.vision.features_per_request = 16384;
+        ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 2048,
+            contract,
+            identity: [1; 32],
+            model_id: "windowed_patch".into(),
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: 64,
+                snapshots: 40,
+            },
+            eos_token_ids: vec![1],
+            sampling_ranges: Default::default(),
+            sampling_defaults: crate::model::SamplingParameters::default(),
+            max_new_tokens: 256,
+            speculative_widths: Vec::new(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            device_pages: None,
+            video_feature_token: None,
         }
     }
 }

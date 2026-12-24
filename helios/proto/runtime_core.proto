@@ -553,6 +553,7 @@ enum ImagePreparationKind {
   PADDED_GRID_IMAGE_PREPARATION = 10;
   AREA_BUDGET_IMAGE_PREPARATION = 11;
   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
+  WINDOWED_PATCH_IMAGE_PREPARATION = 13;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -567,6 +568,7 @@ enum ImageLayoutKind {
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
   ROW_BROKEN_IMAGE_LAYOUT = 11;
+  WINDOWED_IMAGE_LAYOUT = 12;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -734,6 +736,7 @@ message ImageSettings {
     Empty padded_grid = 10;
     AreaBudgetImageSettings area_budget = 11;
     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
+    WindowedPatchImageSettings windowed_patch = 13;
   }
 }
 message MaxSidePatchMergeImageSettings {
@@ -745,6 +748,19 @@ message MaxSidePatchMergeImageSettings {
   string image_token = 6;
   string image_break_token = 7;
   string image_end_token = 8;
+}
+message ImageEnvelopeTokens {
+  string start_token = 1;
+  string end_token = 2;
+}
+message WindowedPatchImageSettings {
+  uint64 max_image_tokens = 1;
+  repeated float image_mean = 2;
+  repeated float image_std = 3;
+  ImageEnvelopeTokens envelope = 4;
+  // Token the layout expands for video inputs; absent when the core
+  // declares no video input.
+  optional uint32 video_token_id = 5;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;

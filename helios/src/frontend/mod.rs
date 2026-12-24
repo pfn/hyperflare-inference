@@ -323,6 +323,9 @@ fn token_segments(text: &str, hints: &mut Vec<usize>) -> serde_json::Result<Vec<
 
 pub struct RenderedPrompt {
     pub image_sources: Vec<String>,
+    /// Data URLs of video inputs, in prompt part order; the chat template renders
+    /// one video placeholder per part in the same order.
+    pub video_sources: Vec<String>,
     /// Indices in image_sources whose expanded spans end at requested checkpoints.
     pub image_checkpoint_hints: Vec<usize>,
     pub text: String,
@@ -2078,6 +2081,7 @@ impl Frontend {
         }
         let mut messages = messages.to_vec();
         let mut image_sources = Vec::new();
+        let mut video_sources = Vec::new();
         let mut image_checkpoint_hints = Vec::new();
         let mut checkpoint_hints = Vec::new();
         for (index, message) in messages.iter_mut().enumerate() {
@@ -2116,12 +2120,9 @@ impl Frontend {
                         let url = part["video_url"]["url"]
                             .as_str()
                             .ok_or_else(|| deepseek::invalid("video_url.url must be a string"))?;
-                        if checkpoint_hints.contains(&(index, part_index + 1)) {
-                            image_checkpoint_hints.push(image_sources.len());
-                        }
-                        let image_index = image_sources.len();
-                        image_sources.push(url.to_owned());
-                        *part = serde_json::json!({"type":"video", "image_index":image_index});
+                        let video_index = video_sources.len();
+                        video_sources.push(url.to_owned());
+                        *part = serde_json::json!({"type":"video", "video_index":video_index});
                     }
                 }
             }
@@ -2226,6 +2227,7 @@ impl Frontend {
             }) = previous
             && (self.spelled_image_placeholder.is_none()
                 || (!*prev_images && image_sources.is_empty()))
+            && video_sources.is_empty()
             && tokenizer_is_parallel_eligible(&self.tokenizer, false)
         {
             if let Some((token_ids, message_boundaries, next_prefix, reused)) =
@@ -2248,6 +2250,7 @@ impl Frontend {
                         text,
                         token_ids,
                         image_sources,
+                        video_sources,
                         image_checkpoint_hints,
                         ordinary,
                     },
@@ -2257,6 +2260,7 @@ impl Frontend {
             }
         }
         if segmented && !continued && hint_bytes.is_empty() && marks_monotonic
+            && video_sources.is_empty()
             && let Some(RenderedPrefix {
                 kind:
                     prefix::PrefixKind::JinjaSegments {
@@ -2285,6 +2289,7 @@ impl Frontend {
                         text,
                         token_ids,
                         image_sources,
+                        video_sources,
                         image_checkpoint_hints,
                         ordinary: Vec::new(),
                     },
@@ -2386,6 +2391,7 @@ impl Frontend {
                 text,
                 token_ids,
                 image_sources,
+                video_sources,
                 image_checkpoint_hints,
                 // Segmented text is not the template output the ranges index.
                 ordinary: if segmented { Vec::new() } else { ordinary },

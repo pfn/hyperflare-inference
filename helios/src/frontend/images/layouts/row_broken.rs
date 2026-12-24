@@ -71,6 +71,7 @@ pub(crate) fn prepare_input(
             return Err("image placeholder count does not match input images".into());
         }
         return Ok(PreparedInput {
+            expansion_inputs: vec![],
             tokens: rendered.token_ids.clone(),
             data: PromptData {
                 vision_token_indices: vec![-1; rendered.token_ids.len()],
@@ -146,6 +147,7 @@ pub(crate) fn prepare_input(
         image += 1;
     }
     Ok(PreparedInput {
+        expansion_inputs: vec![],
         token_expansions,
         tokens,
         data: PromptData {
@@ -247,6 +249,7 @@ mod tests {
             token_ids,
             message_boundaries: vec![],
             image_sources: vec![],
+            video_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
         };

@@ -546,7 +546,7 @@ fn image_expansion_preserves_literal_markers_and_real_placeholders() {
             .process(&[RgbImage::new(64, 64, vec![0; 64 * 64 * 3]).unwrap()])
             .unwrap();
         let expanded = processor
-            .expand_prompt(&frontend, &rendered.token_ids, &images)
+            .expand_prompt(&frontend, &rendered.token_ids, &images, &[])
             .unwrap();
         assert!(expanded.token_ids.starts_with(&literal));
         assert_eq!(
@@ -560,7 +560,7 @@ fn image_expansion_preserves_literal_markers_and_real_placeholders() {
         assert!(!expanded.token_ids.contains(&video_id));
         assert_eq!(
             processor
-                .expand_prompt(&frontend, &literal, &ProcessedImages::default())
+                .expand_prompt(&frontend, &literal, &ProcessedImages::default(), &[])
                 .unwrap()
                 .token_ids,
             literal

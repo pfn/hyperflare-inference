@@ -122,6 +122,7 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
             "video_url" => Ok(Part::Video(field(&part["video_url"], "url")?.into())),
+            "input_video" | "video" => Ok(Part::Video(field(part, "video_url")?.into())),
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {

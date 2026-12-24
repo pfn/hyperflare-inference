@@ -99,6 +99,7 @@ impl Fixture {
             speculative_token_capacity: 0,
             decode_weight_bytes: 0,
             device_pages: None,
+            video_feature_token: None,
         };
         let delimiters =
             flare_helios::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)

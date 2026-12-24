@@ -1768,6 +1768,7 @@ pub(super) async fn edit(
                 Some(&processor),
                 &rendered_cond,
                 shared_inputs,
+                Vec::new(),
             )
             .map_err(|error| error.admission_context(AdmissionError::Invalid))
         };
@@ -3211,6 +3212,7 @@ pub(crate) mod tests {
             speculative_token_capacity: 64,
             decode_weight_bytes: 0,
             device_pages: None,
+            video_feature_token: None,
         };
         config.contract.vocabulary = 130;
         config.contract.input_vocabulary = 130;
@@ -4716,7 +4718,10 @@ pub(crate) mod tests {
                 "output_modalities": ["text", "image"],
             })
         );
-        assert_eq!(card["flare"]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(
+            card["flare"]["input_modalities"],
+            json!(["text", "image"])
+        );
         assert_eq!(card["flare"]["output_modalities"], json!(["text", "image"]));
         assert!(card["flare"].get("negative_prompt").is_none());
         assert_eq!(card["flare"]["image_editing"], json!(false));
