@@ -1026,31 +1026,51 @@ pub(crate) fn validate_loaded_image_processor(
         }
     }
     if let Some(video_token) = image_tokens.and_then(|layout| layout.video_feature_token) {
-        if processor.video_config().is_none() {
-            return Err(
-                "declared frontend.image_tokens.video_feature_token requires prepared frontend video settings"
-                    .into(),
-            );
-        }
-        if !matches!(
+        let windowed = matches!(
             (
                 processor.preparation_kind(),
                 model.contract.frontend.image_layout,
             ),
             (
-                crate::model::contract::ImagePreparationKind::Qwen,
-                Some(crate::model::contract::ImageLayoutKind::Qwen),
-            ) | (
-                crate::model::contract::ImagePreparationKind::Glm,
-                Some(crate::model::contract::ImageLayoutKind::Glm),
-            )
-        ) {
-            return Err(format!(
-                "image preparation {:?} with layout {:?} does not support prepared frontend video inputs",
-                processor.preparation_kind(),
-                model.contract.frontend.image_layout
-            )
-            .into());
+                crate::model::contract::ImagePreparationKind::WindowedPatch,
+                Some(crate::model::contract::ImageLayoutKind::Windowed),
+            ),
+        );
+        if windowed {
+            // Fork-path video: the WindowedPatch profile samples whole clips
+            // through its own pipeline and declares no native video settings.
+            if processor.video_config().is_some() {
+                return Err(
+                    "windowed video takes no prepared frontend video settings".into(),
+                );
+            }
+        } else {
+            if processor.video_config().is_none() {
+                return Err(
+                    "declared frontend.image_tokens.video_feature_token requires prepared frontend video settings"
+                        .into(),
+                );
+            }
+            if !matches!(
+                (
+                    processor.preparation_kind(),
+                    model.contract.frontend.image_layout,
+                ),
+                (
+                    crate::model::contract::ImagePreparationKind::Qwen,
+                    Some(crate::model::contract::ImageLayoutKind::Qwen),
+                ) | (
+                    crate::model::contract::ImagePreparationKind::Glm,
+                    Some(crate::model::contract::ImageLayoutKind::Glm),
+                )
+            ) {
+                return Err(format!(
+                    "image preparation {:?} with layout {:?} does not support prepared frontend video inputs",
+                    processor.preparation_kind(),
+                    model.contract.frontend.image_layout
+                )
+                .into());
+            }
         }
         if let Some(processor_video_token) = processor.video_token_id()
             && processor_video_token != video_token
