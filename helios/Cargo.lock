@@ -876,7 +876,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
- "tinymp4",
+ "tinymp4 0.1.0 (git+https://github.com/lukealonso/tinymp4?rev=6dbff307077e8b5d7dc09078ab6a5c6670c0adbc)",
+ "tinymp4 0.1.0 (git+https://github.com/pfn/tinymp4?rev=f112f93)",
  "tokenizers",
  "tokio",
  "tokio-tungstenite",
@@ -2870,6 +2871,15 @@ dependencies = [
 name = "tinymp4"
 version = "0.1.0"
 source = "git+https://github.com/lukealonso/tinymp4?rev=6dbff307077e8b5d7dc09078ab6a5c6670c0adbc#6dbff307077e8b5d7dc09078ab6a5c6670c0adbc"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tinymp4"
+version = "0.1.0"
+source = "git+https://github.com/pfn/tinymp4?rev=f112f93#f112f93016a4a7618c5fd9151fab36cefc96d32e"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
