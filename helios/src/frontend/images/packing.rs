@@ -180,18 +180,23 @@ fn merged_grid(
         Some(ImageLayoutKind::Qwen | ImageLayoutKind::Glm)
     ) {
         let [t, h, w] = geometry.grid_thw;
-        let expected = (t == 1)
-            .then(|| {
-                usize::try_from(h)
-                    .ok()
-                    .filter(|&h| h > 0 && h % super::MERGE == 0)
-            })
-            .flatten()
+        // One image (or one native per-chunk video slice) is t = 1; a
+        // fork-path video chunk packs t = its temporal-pair count. Either
+        // way the patch grid is t·h·w with MERGE-aligned h and w.
+        let expected = usize::try_from(h)
+            .ok()
+            .filter(|&h| h > 0 && h % super::MERGE == 0)
             .and_then(|h| {
                 usize::try_from(w)
                     .ok()
                     .filter(|&w| w > 0 && w % super::MERGE == 0)
-                    .and_then(|w| h.checked_mul(w))
+                    .and_then(|w| {
+                        usize::try_from(t)
+                            .ok()
+                            .filter(|&t| t > 0)
+                            .and_then(|t| t.checked_mul(h))
+                            .and_then(|t_h| t_h.checked_mul(w))
+                    })
             });
         if expected != Some(geometry.patches)
             || geometry.tokens.checked_mul(super::MERGE * super::MERGE) != Some(geometry.patches)
@@ -1257,10 +1262,13 @@ mod tests {
         let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
         assert_eq!((num_patches, offset), (16, 5));
 
-        // Reject t != 1, odd spatial dimensions, and h * w != patches.
+        // Reject t = 0, odd spatial dimensions, and t·h·w != patches. A
+        // consistent multi-pair grid ([2, 4, 4]) is legal: fork-path video
+        // chunks pack t = their temporal-pair count.
+        assert!(prepare(&config, handle, &make_images([2, 4, 4], 32, 8), 0, 5, 1024).is_ok());
         for bad in [
             make_images([0, 4, 4], 16, 4),
-            make_images([2, 4, 4], 32, 8),
+            make_images([2, 4, 4], 16, 4),
             make_images([1, 3, 4], 12, 3),
             make_images([1, 4, 3], 12, 3),
             make_images([1, 4, 4], 32, 8),
@@ -1328,9 +1336,11 @@ mod tests {
         let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
         assert_eq!((num_patches, offset), (16, 12));
 
+        // A consistent multi-pair grid is legal (fork-path video chunks).
+        assert!(prepare(&config, handle, &make_images([2, 4, 4], 32, 8), 0, 12, 1024).is_ok());
         for bad in [
             make_images([0, 4, 4], 16, 4),
-            make_images([2, 4, 4], 32, 8),
+            make_images([2, 4, 4], 16, 4),
             make_images([1, 3, 4], 12, 3),
             make_images([1, 4, 3], 12, 3),
             make_images([1, 4, 4], 32, 8),
