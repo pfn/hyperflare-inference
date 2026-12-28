@@ -1835,13 +1835,13 @@ mod tests {
     }
 
     #[test]
-    fn admission_checks_processed_capacity_without_changing_resize() {
+    fn admission_scales_oversized_geometry_into_the_patch_budget() {
         let processor = processor(ImageLimits::default());
         assert_eq!(processor.geometry(2033, 2033).unwrap().patches, 16_384);
-        assert!(matches!(
-            processor.geometry(2080, 2080).unwrap_err(),
-            Error::Frontend(FrontendError::Input(_))
-        ));
+        // An image over the per-image budget scales down into the largest
+        // prepared graph instead of failing admission.
+        let scaled = processor.geometry(2080, 2080).unwrap();
+        assert!(scaled.patches <= 16_384, "patches {} exceed the cap", scaled.patches);
         assert!(processor.geometry(200, 1).is_ok());
         assert!(matches!(
             processor.geometry(201, 1).unwrap_err(),

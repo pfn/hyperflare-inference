@@ -417,6 +417,53 @@ mod tests {
     }
 
     #[test]
+    fn geometry_scales_oversized_images_into_the_patch_cap_instead_of_rejecting() {
+        let settings = QwenImageSettings {
+            min_pixels: 4096,
+            max_pixels: 16_777_216,
+            position_side: 48,
+            image_token_id: 100,
+            video_token_id: 101,
+        };
+        // A 16,384-patch graph: a 4.3 MP image (5460 tokens natural) must scale
+        // to fit instead of failing admission with "image needs N image tokens".
+        let proc = QwenProcessor::load(
+            &settings,
+            ImageLimits { max_patches_per_image: 16_384, ..ImageLimits::default() },
+        )
+        .unwrap();
+        let geo = proc.patches.geometry(4096, 2936).unwrap();
+        assert!(geo.patches <= 16_384, "patches {} exceed the cap", geo.patches);
+        assert_eq!(geo.width % 32, 0);
+        assert_eq!(geo.height % 32, 0);
+        assert_eq!(geo.tokens, geo.patches / 4);
+        // Aspect ratio is preserved to within one grid cell per side.
+        let natural = 4096.0 / 2936.0;
+        let scaled = geo.width as f64 / geo.height as f64;
+        assert!(
+            (natural / scaled - 1.0).abs() < 0.05,
+            "aspect drifted: {natural} vs {scaled}"
+        );
+
+        // Images already inside the cap are untouched by the clamp: the
+        // smart-resize rounds each side to 32-multiples (640 and 480 are
+        // already on-grid).
+        let small = proc.patches.geometry(640, 480).unwrap();
+        assert_eq!((small.width, small.height), (640, 480));
+        assert_eq!(small.patches, (640 / 16) * (480 / 16));
+
+        // A tight cap still admits the minimum grid.
+        let tiny = QwenProcessor::load(
+            &settings,
+            ImageLimits { max_patches_per_image: 16, ..ImageLimits::default() },
+        )
+        .unwrap();
+        let min_grid = tiny.patches.geometry(4096, 2936).unwrap();
+        assert_eq!(min_grid.patches, 8);
+        assert_eq!((min_grid.width, min_grid.height), (64, 32));
+    }
+
+    #[test]
     fn process_frame_pair_packs_distinct_temporal_slices_and_reuses_identical_frames() {
         let settings = QwenImageSettings {
             min_pixels: 4096,

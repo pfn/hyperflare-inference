@@ -52,6 +52,18 @@ pub(super) fn compute_geometry(
         target_h = (h * beta / factor).ceil() * factor;
         target_w = (w * beta / factor).ceil() * factor;
     }
+    // Scale-to-fit: a grid larger than the largest prepared vision graph
+    // shrinks into it instead of failing admission, matching the video
+    // duration scaler and the windowed profile's resize policy. Flooring
+    // each side to the patch-grid factor keeps the target on-grid, so the
+    // result never exceeds the cap.
+    let max_cells = (limits.max_patches_per_image / (MERGE * MERGE)) as f64;
+    let cells = (target_h / factor) * (target_w / factor);
+    if max_cells > 0.0 && cells > max_cells {
+        let beta = (cells / max_cells).sqrt();
+        target_h = ((target_h / beta / factor).floor() * factor).max(factor);
+        target_w = ((target_w / beta / factor).floor() * factor).max(factor);
+    }
     let (height, width) = (target_h as usize, target_w as usize);
     let patches = height / patch_size * (width / patch_size);
     check_image_patches(limits, patches)?;
