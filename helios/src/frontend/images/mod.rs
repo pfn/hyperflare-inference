@@ -1569,6 +1569,7 @@ impl ImageProcessor {
     /// WindowedPatch profile (the fork-path video pipeline).
     pub fn process_frames(&self, frames: &[RgbImage]) -> Result<ProcessedImages> {
         let images = match &self.profile {
+            Profile::Qwen(profile) => profile.process_frames(frames)?,
             Profile::WindowedPatch(profile) => profile.process_frames(frames)?,
             _ => {
                 return Err(Error::frontend(FrontendError::Input(Failure::new(
@@ -1676,7 +1677,15 @@ impl ImageProcessor {
         images: &ProcessedImages,
         videos: &[VideoExpansion],
     ) -> Result<ImagePrompt> {
-        self.expand_prompt_with_timestamps(frontend, prompt_token_ids, images, &[])
+        match &self.profile {
+            // Fork-path video: whole-clip inputs with per-pair timestamp
+            // prefixes. Native video cores carry no VideoExpansion inputs and
+            // keep the timestamped per-chunk flow.
+            Profile::Qwen(profile) if !videos.is_empty() => {
+                profile.expand_prompt_with_videos(frontend, prompt_token_ids, images, videos)
+            }
+            _ => self.expand_prompt_with_timestamps(frontend, prompt_token_ids, images, &[]),
+        }
     }
 
     pub(crate) fn expand_prompt_with_timestamps(

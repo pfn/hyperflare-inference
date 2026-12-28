@@ -525,7 +525,14 @@ pub fn validate_continuation_prompt_data(
                 .enumerate()
                 .any(|(position, (token, index))| {
                     if position < initial_prompt_tokens {
-                        layout.is_feature_token(*token) != (*index >= 0)
+                        {
+                            let feature_bearing = |token: u32| {
+                                token == layout.feature_token
+                                    || layout.video_feature_token == Some(token)
+                                    || config.video_feature_token == Some(token)
+                            };
+                            feature_bearing(*token) != (*index >= 0)
+                        }
                     } else {
                         *index != -1
                     }
